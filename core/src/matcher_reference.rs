@@ -159,6 +159,13 @@ impl Matcher<'_> {
                     .entry((hit.q_t, hit.ref_t, hit.original_hash, hit.matched_hash))
                     .or_default() += 1;
             }
+            if let Some(tolerance) = QUERY_PROFILE.residual_tolerance_bins {
+                let fit = &evidence.fit;
+                remaining.retain(|hit| {
+                    let predicted = fit.slope as f32 * hit.q_t as f32 + fit.offset as f32;
+                    (hit.delta() as f32 - predicted).abs() > tolerance as f32
+                });
+            }
             remaining.retain(|hit| {
                 let key = (hit.q_t, hit.ref_t, hit.original_hash, hit.matched_hash);
                 let Some(count) = selected.get_mut(&key) else {

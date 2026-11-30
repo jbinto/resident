@@ -31,11 +31,17 @@ const IDENTITY: &str = concat!(
 
 /// Query-time gates. Extraction identity (`config_id`) never changes; a query profile
 /// may loosen these via `RESIDENT_QUERY_PROFILE="min_dur=2,min_hits=6,min_filtered=4"`.
+/// `residual_tolerance=N` (off by default) changes multiline peeling: see the field.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryProfile {
     pub min_hits_unfiltered: usize,
     pub min_hits_filtered_exclusive: usize,
     pub min_match_duration_seconds: f64,
+    /// Multiline only. After a line is accepted, also drop from the residual every hit within
+    /// this many time bins of that line (anywhere in the region), not just the line's own
+    /// filtered hits (±QUERY_RANGE). A line at another speed crossing a strong match then cannot
+    /// score on the strong match's near-line hits (the "voter echo"). `None` keeps exact removal.
+    pub residual_tolerance_bins: Option<u32>,
 }
 
 pub static QUERY_PROFILE: std::sync::LazyLock<QueryProfile> = std::sync::LazyLock::new(|| {
@@ -43,6 +49,7 @@ pub static QUERY_PROFILE: std::sync::LazyLock<QueryProfile> = std::sync::LazyLoc
         min_hits_unfiltered: MIN_HITS_UNFILTERED,
         min_hits_filtered_exclusive: MIN_HITS_FILTERED_EXCLUSIVE,
         min_match_duration_seconds: MIN_MATCH_DURATION_SECONDS,
+        residual_tolerance_bins: None,
     };
     if let Ok(spec) = std::env::var("RESIDENT_QUERY_PROFILE") {
         for kv in spec.split(',').filter(|s| !s.is_empty()) {
@@ -53,6 +60,9 @@ pub static QUERY_PROFILE: std::sync::LazyLock<QueryProfile> = std::sync::LazyLoc
                 "min_dur" => p.min_match_duration_seconds = v.parse().expect("min_dur"),
                 "min_hits" => p.min_hits_unfiltered = v.parse().expect("min_hits"),
                 "min_filtered" => p.min_hits_filtered_exclusive = v.parse().expect("min_filtered"),
+                "residual_tolerance" => {
+                    p.residual_tolerance_bins = Some(v.parse().expect("residual_tolerance"));
+                }
                 other => panic!("RESIDENT_QUERY_PROFILE: unknown key {other}"),
             }
         }
@@ -83,6 +93,8 @@ pub struct EffectiveProfile {
     pub query_range: u64,
     pub hit_part_max_size: usize,
     pub hit_part_divider: usize,
+    /// Multiline residual tolerance in time bins; null = exact removal (the default).
+    pub residual_tolerance_bins: Option<u32>,
 }
 
 pub fn effective_profile() -> EffectiveProfile {
@@ -93,7 +105,8 @@ pub fn effective_profile() -> EffectiveProfile {
         env,
         overridden: profile.min_hits_unfiltered != MIN_HITS_UNFILTERED
             || profile.min_hits_filtered_exclusive != MIN_HITS_FILTERED_EXCLUSIVE
-            || profile.min_match_duration_seconds != MIN_MATCH_DURATION_SECONDS,
+            || profile.min_match_duration_seconds != MIN_MATCH_DURATION_SECONDS
+            || profile.residual_tolerance_bins.is_some(),
         min_hits_unfiltered: profile.min_hits_unfiltered,
         min_hits_filtered_exclusive: profile.min_hits_filtered_exclusive,
         min_match_duration_seconds: profile.min_match_duration_seconds,
@@ -103,6 +116,7 @@ pub fn effective_profile() -> EffectiveProfile {
         query_range: QUERY_RANGE,
         hit_part_max_size: HIT_PART_MAX_SIZE,
         hit_part_divider: HIT_PART_DIVIDER,
+        residual_tolerance_bins: profile.residual_tolerance_bins,
     }
 }
 

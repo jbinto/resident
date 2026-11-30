@@ -34,12 +34,17 @@ carries `"stamp"`: what produced it, so two answers can be compared and a banked
   "query_profile": {"source": "default"|"env", "env": "<RESIDENT_QUERY_PROFILE>"?,
     "overridden": bool, "min_hits_unfiltered": N, "min_hits_filtered_exclusive": N,
     "min_match_duration_seconds": s, "min_sec_with_match": f, "time_factor": [lo, hi],
-    "pitch_factor": [lo, hi], "query_range": N, "hit_part_max_size": N, "hit_part_divider": N},
+    "pitch_factor": [lo, hi], "query_range": N, "hit_part_max_size": N, "hit_part_divider": N,
+    "residual_tolerance_bins": N | null},
   "request": {"verb": "...", ...every parameter with its default filled in}}
 ```
 
 `query_profile` gives the gate values in effect, not a name: `RESIDENT_QUERY_PROFILE` (read once per
-process) loosens three of them, and a loosened answer is not comparable with a default one.
+process; keys `min_dur`, `min_hits`, `min_filtered`, `residual_tolerance`) loosens three of them or
+changes multiline peeling, and such an answer is not comparable with a default one.
+`residual_tolerance=N` (off by default) makes multiline peeling also drop every residual hit within
+N time bins of an accepted line, not only that line's own filtered hits (±`query_range`), so a line
+at another speed crossing a strong match cannot score on the strong match's near-line hits.
 `request` echoes the bounds that say what an empty answer means (window, `k`, targets, exclusions,
 flags); inline `prints` are counted as `inline_prints`, not echoed. `passages`/`discover` keep their
 `snapshot` unchanged beside the stamp. `ping` also reports `commit`, `dirty` and `query_profile`.
