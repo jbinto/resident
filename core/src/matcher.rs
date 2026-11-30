@@ -19,6 +19,26 @@ pub struct EvidenceHit {
     pub ref_seconds: f64,
     pub original_hash: u64,
     pub matched_hash: u64,
+    /// Frequency bins of the probe print and of the stored print (`binToHz` in ENGINE-FACTS
+    /// §time), so a pitch can be read off every hit, not only the one at `x1`.
+    pub q_f: u16,
+    pub ref_f: u16,
+}
+
+/// The voter's own line fit (ENGINE-FACTS §matcher steps 5-7), in time bins: `y1`/`y2` are the
+/// modal offsets (reference minus probe time) of the first and last hit parts, `x1`/`x2` the probe
+/// times of the hits that carry them, `slope = (y2 - y1) / (x2 - x1)` and `offset = y1 - slope * x1`
+/// (Java floats, widened). The pitch factor is read off the one hit at `x1`, whose bins are kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineFit {
+    pub y1: i64,
+    pub y2: i64,
+    pub x1: u32,
+    pub x2: u32,
+    pub slope: f64,
+    pub offset: f64,
+    pub x1_q_f: u16,
+    pub x1_ref_f: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +58,7 @@ pub struct Evidence {
     pub hits: Vec<EvidenceHit>,
     pub offset_top: Vec<HistogramBin>,
     pub per_second: Vec<DensityBin>,
+    pub fit: LineFit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -713,7 +734,19 @@ impl<'a> Matcher<'a> {
             }));
         }
         let resource = self.store.resource_by_id(resource_id)?;
-        let evidence = include_evidence.then(|| make_evidence(&filtered, &density));
+        let evidence = include_evidence.then(|| {
+            let fit = LineFit {
+                y1,
+                y2,
+                x1: first_hit.q_t,
+                x2: last_hit.q_t,
+                slope: f64::from(slope),
+                offset: f64::from(offset),
+                x1_q_f: first_hit.q_f,
+                x1_ref_f: first_hit.ref_f,
+            };
+            make_evidence(&filtered, &density, fit)
+        });
         Ok(Ok(MatchRow {
             ref_key: resource.key.clone(),
             q_start,
@@ -806,7 +839,7 @@ fn java_long_bucket(hash: u64, capacity: usize) -> usize {
     ((folded ^ (folded >> 16)) as usize) & (capacity - 1)
 }
 
-fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>) -> Evidence {
+fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>, fit: LineFit) -> Evidence {
     let mut offsets = HashMap::<i64, usize>::new();
     for &hit in filtered {
         *offsets.entry(hit.delta()).or_default() += 1;
@@ -827,6 +860,8 @@ fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>) -> Evidence {
                 ref_seconds: bins_to_seconds(hit.ref_t),
                 original_hash: hit.original_hash,
                 matched_hash: hit.matched_hash,
+                q_f: hit.q_f,
+                ref_f: hit.ref_f,
             })
             .collect(),
         offset_top,
@@ -834,6 +869,7 @@ fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>) -> Evidence {
             .iter()
             .map(|(&second, &count)| DensityBin { second, count })
             .collect(),
+        fit,
     }
 }
 

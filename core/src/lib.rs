@@ -28,7 +28,7 @@ pub use extract::{
 };
 pub use fingerprint::Fingerprint;
 pub use matcher::{Ask, DensityBin, Evidence, EvidenceHit, HistogramBin, MatchRow, Matcher, Voted};
-pub use matcher::{Gate, Rejection};
+pub use matcher::{Gate, LineFit, Rejection};
 pub use passage::{
     PASSAGE_PROFILE, PairPassages, Passage, PassageAlternate, PassageDiscovery, PassageMatch,
     PassageQuality, PassageSnapshot, SameAudioCandidate, SupportSpan, discover_passages_between,

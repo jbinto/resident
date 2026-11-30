@@ -664,7 +664,7 @@ fn passage_id(
 
 #[cfg(test)]
 mod tests {
-    use crate::{DensityBin, Evidence, EvidenceHit, HistogramBin};
+    use crate::{DensityBin, Evidence, EvidenceHit, HistogramBin, LineFit};
 
     use super::*;
 
@@ -679,6 +679,8 @@ mod tests {
                 ref_seconds: b_start + offset,
                 original_hash: index as u64,
                 matched_hash: index as u64,
+                q_f: 100,
+                ref_f: 100,
             })
             .collect();
         Segment {
@@ -697,6 +699,16 @@ mod tests {
                     second: 0,
                     count: 1,
                 }],
+                fit: LineFit {
+                    y1: 0,
+                    y2: 0,
+                    x1: 0,
+                    x2: 1,
+                    slope: 0.0,
+                    offset: 0.0,
+                    x1_q_f: 100,
+                    x1_ref_f: 100,
+                },
             }),
         }
     }

@@ -110,6 +110,15 @@ default and preserves jar parity when absent/false. When true, accepted lines ar
 each reference's residual hit cloud and the same voter is applied again; ranked secondary rows
 may therefore repeat a `ref_key` at distinct offsets.
 
+`evidence` (here and in `span`/`crosscheck`/`passages` segments) is
+`{"hits": [{"q_t", "ref_t", "q_seconds", "ref_seconds", "original_hash", "matched_hash", "q_f",
+"ref_f"}, ...], "offset_top": [{"bin", "count"}, ...] (top 10), "per_second": [{"second", "count"}, ...],
+"fit": {"y1", "y2", "x1", "x2", "slope", "offset", "x1_q_f", "x1_ref_f"}}`. Hits are the line's
+filtered hits with both frequency bins, so pitch can be read from every hit. `fit` is the voter's
+line in time bins: modal offsets `y1`/`y2` of the first and last parts at probe times `x1`/`x2`,
+`slope`, `offset` (`time_factor = 1/(1-slope)`), and the bins of the one hit at `x1` that the pitch
+factor is read from.
+
 ### candidates — which references a probe contains, with coverage both ways
 ```
 {"prints": [[hash, t, f], ...] | "prints_path": "<.tdb>" | "audio_path": "<file>",
