@@ -28,6 +28,7 @@ fn every_cut_list_counts_what_it_cut() {
             k,
             evidence: false,
             multi_line,
+            rejections: false,
         };
         let all = matcher.ask(&prints, ask(1_000), None, None).unwrap();
         let one = matcher.ask(&prints, ask(1), None, None).unwrap();
@@ -48,8 +49,8 @@ fn every_cut_list_counts_what_it_cut() {
         assert_eq!(one.rows[0], all.rows[0]);
     }
 
-    let all = candidates_answer(&store, &prints, None, None, 1_000).unwrap();
-    let one = candidates_answer(&store, &prints, None, None, 1).unwrap();
+    let all = candidates_answer(&store, &prints, None, None, 1_000, false).unwrap();
+    let one = candidates_answer(&store, &prints, None, None, 1, false).unwrap();
     assert!(all.candidates.len() >= 2);
     assert_eq!(one.total_before_k, all.candidates.len());
     assert_eq!(one.candidates[..], all.candidates[..1]);
@@ -64,6 +65,7 @@ fn every_cut_list_counts_what_it_cut() {
             k,
             evidence: false,
             multi_line,
+            rejections: false,
         };
         let window = None;
         let all =

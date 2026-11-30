@@ -146,6 +146,13 @@ previous straightforward path as a test oracle; tests require byte-identical row
 fixture stores. Evidence retains filtered hits, leading offset bins, and per-second density only
 when requested.
 
+`Matcher::ask` returns a question's whole answer (`Voted`): the rows, the count before the `k` cut,
+and, only when asked, a `Rejection` per touched resource whose vote ended without a line: the first
+gate it failed and every value the voter had measured by then. The voter already computes those
+values; the counting pass records resources under the unfiltered gate only when asked, so the
+default path pays one branch per touched resource. `core/src/rejections.rs` folds per-region
+records into the wire report (counts by gate, the strongest 100 listed).
+
 The off-by-default `multi_line` mode applies that unchanged voter repeatedly to each resource.
 Hits accepted by one line are removed by exact evidence identity; the residual cloud is voted
 again until it cannot pass or the applicable limit has survived. All surviving rows are

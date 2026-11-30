@@ -159,7 +159,9 @@ pub fn passages_between(
         b_key,
         true,
         PASSAGE_GEOMETRY,
-    )?;
+        false,
+    )?
+    .segments;
     let a_content_hash = a_store.fingerprint_content_hash(a_key)?;
     let b_content_hash = b_store.fingerprint_content_hash(b_key)?;
     let snapshot = snapshot(a_store, b_store, a_key)?;
@@ -212,7 +214,9 @@ pub fn discover_passages_between(
         &skip_keys,
         true,
         PASSAGE_GEOMETRY,
-    )?;
+        false,
+    )?
+    .0;
     let a_content_hash = a_store.fingerprint_content_hash(a_key)?;
     let snapshot = snapshot(a_store, b_store, a_key)?;
     let mut matches = Vec::new();

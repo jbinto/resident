@@ -70,6 +70,10 @@ enum Command {
         /// Score only this stored reference (a pair check). Repeat for each.
         #[arg(long = "target")]
         targets: Vec<String>,
+        /// With --envelope: also report the references touched that gave no line, and the gate
+        /// each failed (the strongest 100 listed, all counted).
+        #[arg(long, requires = "envelope")]
+        rejections: bool,
         /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
         /// generation, query gates in effect and the request) instead of the bare answer.
         #[arg(long)]
@@ -104,6 +108,10 @@ enum Command {
         evidence: bool,
         #[arg(long)]
         multi_line: bool,
+        /// With --envelope: also report the references touched that gave no line, and the gate
+        /// each failed (the strongest 100 listed, all counted).
+        #[arg(long, requires = "envelope")]
+        rejections: bool,
         /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
         /// generation, query gates in effect and the request) instead of the bare answer.
         #[arg(long)]
@@ -127,6 +135,10 @@ enum Command {
         /// `k` then counts only other references.
         #[arg(long)]
         skip_self: bool,
+        /// With --envelope: also report the references touched that gave no line, and the gate
+        /// each failed (the strongest 100 listed, all counted).
+        #[arg(long, requires = "envelope")]
+        rejections: bool,
         /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
         /// generation, query gates in effect and the request) instead of the bare answer.
         #[arg(long)]
@@ -381,6 +393,7 @@ fn main() -> anyhow::Result<()> {
             stop,
             k,
             targets,
+            rejections,
             envelope,
         } => {
             if envelope {
@@ -391,6 +404,7 @@ fn main() -> anyhow::Result<()> {
                     window: start.zip(stop).map(|(start, stop)| [start, stop]),
                     k,
                     targets: (!targets.is_empty()).then_some(targets),
+                    rejections,
                 };
                 return print_envelope(&store, request);
             }
@@ -431,6 +445,7 @@ fn main() -> anyhow::Result<()> {
             stop,
             evidence,
             multi_line,
+            rejections,
             envelope,
         } => {
             if envelope {
@@ -441,6 +456,7 @@ fn main() -> anyhow::Result<()> {
                     b_store,
                     evidence,
                     multi_line,
+                    rejections,
                 };
                 return print_envelope(&store, request);
             }
@@ -463,6 +479,7 @@ fn main() -> anyhow::Result<()> {
             evidence,
             multi_line,
             skip_self,
+            rejections,
             envelope,
         } => {
             if envelope {
@@ -475,6 +492,7 @@ fn main() -> anyhow::Result<()> {
                     evidence,
                     multi_line,
                     skip_self,
+                    rejections,
                 };
                 return print_envelope(&store, request);
             }

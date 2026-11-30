@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use resident_core::config::{MAX_FREQUENCY_BIN, MAX_HASH, bins_to_seconds, effective_profile};
+use resident_core::rejections::{region_extent, report};
 use resident_core::{
     Ask, DumpResource, Error, Fingerprint, Matcher, ResourceMeta, Store, candidates_answer,
     crosscheck_answer, discover_passages_between, extract_audio, load_dump_dir, load_prints,
-    passages_between, probe_window, span_between, span_between_multiline,
+    passages_between, probe_window, span_answer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +36,9 @@ pub(crate) enum Request {
         k: usize,
         #[serde(default)]
         targets: Option<Vec<String>>,
+        /// Also report the references touched that gave no line, and the gate each failed.
+        #[serde(default)]
+        rejections: bool,
     },
     Match {
         #[serde(default, skip_serializing)]
@@ -47,6 +51,9 @@ pub(crate) enum Request {
         evidence: bool,
         #[serde(default)]
         multi_line: bool,
+        /// Also report the references touched that gave no line, and the gate each failed.
+        #[serde(default)]
+        rejections: bool,
     },
     Span {
         a_key: String,
@@ -59,6 +66,9 @@ pub(crate) enum Request {
         evidence: bool,
         #[serde(default)]
         multi_line: bool,
+        /// Also report the references touched that gave no line, and the gate each failed.
+        #[serde(default)]
+        rejections: bool,
     },
     Crosscheck {
         a_key: String,
@@ -75,6 +85,9 @@ pub(crate) enum Request {
         multi_line: bool,
         #[serde(default)]
         skip_self: bool,
+        /// Also report the references touched that gave no line, and the gate each failed.
+        #[serde(default)]
+        rejections: bool,
     },
     Passages {
         a_key: String,
@@ -427,6 +440,7 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
             window,
             k,
             targets,
+            rejections,
         } => {
             let (prints, duration) = match audio_path {
                 Some(audio_path) => {
@@ -445,7 +459,8 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
                 window.map(|window| (window[0], window[1])),
                 duration,
             )?;
-            let answer = candidates_answer(store, &prints, duration, targets.as_deref(), k)?;
+            let answer =
+                candidates_answer(store, &prints, duration, targets.as_deref(), k, rejections)?;
             serde_json::to_value(answer)
                 .map_err(|error| Error::Internal(format!("serialize candidates: {error}")))
         }
@@ -455,15 +470,24 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
             k,
             evidence,
             multi_line,
+            rejections,
         } => {
             let prints = wire_prints(prints, prints_path)?;
             let ask = Ask {
                 k,
                 evidence,
                 multi_line,
+                rejections,
             };
-            let voted = Matcher::new(store).ask(&prints, ask, None, None)?;
-            Ok(json!({ "rows": voted.rows, "total_before_k": voted.total_before_k }))
+            let mut voted = Matcher::new(store).ask(&prints, ask, None, None)?;
+            let rows = std::mem::take(&mut voted.rows);
+            let mut body = json!({ "rows": rows, "total_before_k": voted.total_before_k });
+            if rejections {
+                let report = report(store, [(region_extent(&prints), voted)], |_| true)?;
+                body["rejections"] = serde_json::to_value(report)
+                    .map_err(|error| Error::Internal(format!("serialize rejections: {error}")))?;
+            }
+            Ok(body)
         }
         Request::Span {
             a_key,
@@ -472,15 +496,19 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
             b_store: _,
             evidence,
             multi_line,
+            rejections,
         } => {
             let target_store = target.unwrap_or(store);
             let window = a_window.map(|window| (window[0], window[1]));
-            let segments = if multi_line {
-                span_between_multiline(store, target_store, &a_key, window, &b_key, evidence)?
-            } else {
-                span_between(store, target_store, &a_key, window, &b_key, evidence)?
+            let ask = Ask {
+                k: 1,
+                evidence,
+                multi_line,
+                rejections,
             };
-            Ok(json!({ "segments": segments }))
+            let answer = span_answer(store, target_store, &a_key, window, &b_key, ask)?;
+            serde_json::to_value(answer)
+                .map_err(|error| Error::Internal(format!("serialize span: {error}")))
         }
         Request::Crosscheck {
             a_key,
@@ -491,6 +519,7 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
             evidence,
             multi_line,
             skip_self,
+            rejections,
         } => {
             let keys = match targets {
                 Targets::All(value) if value == "all" => None,
@@ -507,6 +536,7 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
                 k,
                 evidence,
                 multi_line,
+                rejections,
             };
             let answer = crosscheck_answer(
                 store,
@@ -957,6 +987,24 @@ mod tests {
         assert_eq!(candidates["targets"], json!([keys[0]]));
         assert_eq!(stamped(3)["k"], 3);
         assert_eq!(stamped(5)["exclude_keys"], json!([keys[2]]));
+
+        // Rejections appear only when asked, on every verb that takes the flag.
+        for request in &requests[..4] {
+            assert!(
+                process_line(&state, &request.to_string())
+                    .get("rejections")
+                    .is_none()
+            );
+            let mut asked = request.clone();
+            asked["rejections"] = json!(true);
+            let response = process_line(&state, &asked.to_string());
+            let report = &response["rejections"];
+            assert!(
+                report["references_touched"].as_u64().is_some(),
+                "{response}"
+            );
+            assert_eq!(response["stamp"]["request"]["rejections"], true);
+        }
 
         let ping = process_line(&state, r#"{"id":"g","verb":"ping"}"#);
         assert_eq!(ping["commit"], env!("RESIDENT_COMMIT"));

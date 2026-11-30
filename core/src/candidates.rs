@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::TIME_BIN_SECONDS;
 use crate::passage::support_from_hits;
-use crate::{Error, Fingerprint, MatchRow, Matcher, Result, Store, SupportSpan};
+use crate::rejections::{RejectionReport, region_extent, report};
+use crate::{Ask, Error, Fingerprint, MatchRow, Matcher, Result, Store, SupportSpan, Voted};
 
 /// Probe regions, as `crosscheck`'s: each votes independently, so one reference can match at
 /// several offsets and a long probe can hold several references.
@@ -101,6 +102,9 @@ pub struct CandidatesAnswer {
     pub candidates: Vec<Candidate>,
     pub total_before_k: usize,
     pub probe: ProbeSummary,
+    /// Only when asked: the references the probe touched that gave no line, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<RejectionReport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,17 +127,19 @@ pub fn candidates(
     query_duration: Option<f64>,
     k: usize,
 ) -> Result<Vec<Candidate>> {
-    Ok(candidates_answer(store, prints, query_duration, None, k)?.candidates)
+    Ok(candidates_answer(store, prints, query_duration, None, k, false)?.candidates)
 }
 
 /// `candidates` (or, with `targets`, `candidates_among`) with everything the answer knows about
-/// itself: the count before the `k` cut and the probe's regions.
+/// itself: the count before the `k` cut, the probe's regions and, with `rejections`, the
+/// references it touched that gave no line.
 pub fn candidates_answer(
     store: &Store,
     prints: &[Fingerprint],
     query_duration: Option<f64>,
     targets: Option<&[String]>,
     k: usize,
+    rejections: bool,
 ) -> Result<CandidatesAnswer> {
     let ids = match targets {
         Some([]) => return Err(Error::BadRequest("targets must not be empty".into())),
@@ -145,7 +151,7 @@ pub fn candidates_answer(
         ),
         None => None,
     };
-    ranked(store, prints, query_duration, k, ids.as_deref())
+    ranked(store, prints, query_duration, k, ids.as_deref(), rejections)
 }
 
 /// `candidates` scored against `targets` only (TARGETED-CANDIDATES): a pair check of a probe
@@ -159,7 +165,7 @@ pub fn candidates_among(
     targets: &[String],
     k: usize,
 ) -> Result<Vec<Candidate>> {
-    Ok(candidates_answer(store, prints, query_duration, Some(targets), k)?.candidates)
+    Ok(candidates_answer(store, prints, query_duration, Some(targets), k, false)?.candidates)
 }
 
 fn ranked(
@@ -168,6 +174,7 @@ fn ranked(
     query_duration: Option<f64>,
     k: usize,
     targets: Option<&[u32]>,
+    rejections: bool,
 ) -> Result<CandidatesAnswer> {
     if prints.is_empty() {
         return Err(Error::BadRequest("probe prints must not be empty".into()));
@@ -206,18 +213,38 @@ fn ranked(
     };
     let matcher = Matcher::new(store);
     let all = store.resources().len().max(1);
-    let rows: Vec<Result<Vec<MatchRow>>> = regions
+    let ask = Ask {
+        k: all,
+        evidence: true,
+        multi_line: true,
+        rejections,
+    };
+    let voted: Vec<Result<([f64; 2], Voted)>> = regions
         .par_iter()
         .filter(|prints| prints.len() >= 2)
-        .map(|prints| matcher.match_prints_multiline_with(prints, all, true, &table))
+        .map(|prints| {
+            Ok((
+                region_extent(prints),
+                matcher.ask(prints, ask, None, Some(&table))?,
+            ))
+        })
         .collect();
+    let voted = voted.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut by_key = BTreeMap::<String, Vec<MatchRow>>::new();
-    for region in rows {
-        for row in region? {
-            by_key.entry(row.ref_key.clone()).or_default().push(row);
+    for (_, region) in &voted {
+        for row in &region.rows {
+            by_key
+                .entry(row.ref_key.clone())
+                .or_default()
+                .push(row.clone());
         }
     }
+    let rejections = if rejections {
+        Some(report(store, voted, |_| true)?)
+    } else {
+        None
+    };
     let mut found = Vec::with_capacity(by_key.len());
     for (ref_key, mut lines) in by_key {
         lines.sort_by(|a, b| {
@@ -343,6 +370,7 @@ fn ranked(
         candidates: found,
         total_before_k,
         probe,
+        rejections,
     })
 }
 

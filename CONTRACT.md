@@ -50,6 +50,33 @@ The CLI keeps printing bare arrays for `candidates`, `span` and `crosscheck` (ca
 `--envelope` on `candidates`, `span`, `crosscheck`, `passages` and `discover` prints the daemon's
 result body instead, stamp included.
 
+## Rejections (on request)
+
+`match`, `candidates`, `span` and `crosscheck` take `"rejections": true` (CLI `--rejections`, with
+`--envelope`). The answer then also carries why the references the probe touched gave no line:
+
+```
+"rejections": {"references_touched": N, "references_rejected": N,
+  "by_gate": {"<gate>": N, ...}, "after_line_by_gate": {"<gate>": N, ...},
+  "listed": [{"ref_key": "...", "region": [s, s], "gate": "<gate>", "raw_hits": N,
+    "lines_before": N, "time_factor": f?, "pitch_factor": f?, "filtered_hits": N?,
+    "q_start": s?, "q_stop": s?, "ref_start": s?, "ref_stop": s?, "sec_with_match": f?}, ...],
+  "listed_cut": N}
+```
+
+Gates, in the voter's order: `min_hits_unfiltered` (fewer raw hits than the floor), `factor` (time or
+pitch factor out of range), `min_hits_filtered`, `min_match_duration`, `reference_span` (the line's
+hits span no reference time), `min_sec_with_match`, and `line_limit` (multiline stopped after `k`
+lines: a cap, not a failed test). One record is kept per touched reference and probe region whose
+vote ended without a line (`lines_before` 0, counted in `by_gate`) or without another line (the
+multiline residual, `after_line_by_gate`). Each record carries every measurement the voter had made
+when it stopped, so a near-miss is placed (a 4-second clip is `min_match_duration` with its probe and
+reference seconds and factors). `region` is the probe region's first and last print. Counts cover
+every record; `listed` holds the strongest 100 (most raw hits, then fewer lines before, then
+resource) and `listed_cut` the rest, because a whole-store question touches thousands of references
+with a few hits each. A crosscheck reports only its target set. Asking never changes the answer's
+other fields; absent or false, nothing is added. `passages` and `discover` do not take the flag.
+
 ## Identity
 
 Resources are keyed by **caller-supplied opaque strings** (`key`). The fixtures use corpus
