@@ -94,6 +94,27 @@ pub struct CandidateSupport {
     pub hits: usize,
 }
 
+/// A whole `candidates` answer: the rows, how many references there were before the `k` cut, and
+/// the probe as it was asked (the duration coverage divides by, and its regions).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidatesAnswer {
+    pub candidates: Vec<Candidate>,
+    pub total_before_k: usize,
+    pub probe: ProbeSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbeSummary {
+    pub prints: usize,
+    /// Coverage's denominator: the window's length, else the audio's duration, else the prints'
+    /// extent.
+    pub duration_seconds: f64,
+    /// 30-second regions holding prints; `regions_skipped` of them held fewer than 2 and were not
+    /// voted, so nothing in them could match.
+    pub regions: usize,
+    pub regions_skipped: usize,
+}
+
 /// Rank the references `prints` matches, best first (matched hits, then key), at most `k`.
 /// `query_duration` is the probe's length in seconds; without it, the prints' own extent is used.
 pub fn candidates(
@@ -102,7 +123,29 @@ pub fn candidates(
     query_duration: Option<f64>,
     k: usize,
 ) -> Result<Vec<Candidate>> {
-    ranked(store, prints, query_duration, k, None)
+    Ok(candidates_answer(store, prints, query_duration, None, k)?.candidates)
+}
+
+/// `candidates` (or, with `targets`, `candidates_among`) with everything the answer knows about
+/// itself: the count before the `k` cut and the probe's regions.
+pub fn candidates_answer(
+    store: &Store,
+    prints: &[Fingerprint],
+    query_duration: Option<f64>,
+    targets: Option<&[String]>,
+    k: usize,
+) -> Result<CandidatesAnswer> {
+    let ids = match targets {
+        Some([]) => return Err(Error::BadRequest("targets must not be empty".into())),
+        Some(targets) => Some(
+            targets
+                .iter()
+                .map(|key| store.resource(key).map(|resource| resource.id))
+                .collect::<Result<Vec<u32>>>()?,
+        ),
+        None => None,
+    };
+    ranked(store, prints, query_duration, k, ids.as_deref())
 }
 
 /// `candidates` scored against `targets` only (TARGETED-CANDIDATES): a pair check of a probe
@@ -116,14 +159,7 @@ pub fn candidates_among(
     targets: &[String],
     k: usize,
 ) -> Result<Vec<Candidate>> {
-    if targets.is_empty() {
-        return Err(Error::BadRequest("targets must not be empty".into()));
-    }
-    let ids = targets
-        .iter()
-        .map(|key| store.resource(key).map(|resource| resource.id))
-        .collect::<Result<Vec<u32>>>()?;
-    ranked(store, prints, query_duration, k, Some(&ids))
+    Ok(candidates_answer(store, prints, query_duration, Some(targets), k)?.candidates)
 }
 
 fn ranked(
@@ -132,7 +168,7 @@ fn ranked(
     query_duration: Option<f64>,
     k: usize,
     targets: Option<&[u32]>,
-) -> Result<Vec<Candidate>> {
+) -> Result<CandidatesAnswer> {
     if prints.is_empty() {
         return Err(Error::BadRequest("probe prints must not be empty".into()));
     }
@@ -155,6 +191,12 @@ fn ranked(
             .push(print);
     }
     let regions: Vec<Vec<Fingerprint>> = regions.into_values().collect();
+    let probe = ProbeSummary {
+        prints: prints.len(),
+        duration_seconds: query_duration,
+        regions: regions.len(),
+        regions_skipped: regions.iter().filter(|prints| prints.len() < 2).count(),
+    };
     let hashes: Vec<u64> = regions.iter().flatten().map(|print| print.hash).collect();
     // A target-only table keeps the store-wide presence of every hash, which orders the voter's
     // hits (Panako's hash-map capacity), so the targets' rows are unchanged.
@@ -295,8 +337,13 @@ fn ranked(
             .cmp(&a.matched_hits)
             .then_with(|| a.ref_key.cmp(&b.ref_key))
     });
+    let total_before_k = found.len();
     found.truncate(k);
-    Ok(found)
+    Ok(CandidatesAnswer {
+        candidates: found,
+        total_before_k,
+        probe,
+    })
 }
 
 /// Cut a probe to `[start, stop)` seconds of its own clock. Returns the prints inside and the

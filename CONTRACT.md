@@ -74,8 +74,10 @@ Store block is null iff no store is attached (which is itself only legal for `pi
 ```
 → `{"rows": [{"ref_key": "...", "q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s,
 "score": int, "time_factor": f, "pitch_factor": f, "sec_with_match": f, "evidence": {...}?},
-...]}`
-Rows sorted score-desc then ref_key; truncated to `k`. Semantics = ENGINE-FACTS §matcher.
+...], "total_before_k": N}`
+Rows sorted score-desc then ref_key; truncated to `k`; `total_before_k` is how many rows there were
+before the cut (with `multi_line`, each reference also stops after `k` lines of its own, so the
+count is of those). Semantics = ENGINE-FACTS §matcher.
 No self-exclusion (callers do that), no merging, no score floor. `multi_line` is off by
 default and preserves jar parity when absent/false. When true, accepted lines are removed from
 each reference's residual hit cloud and the same voter is applied again; ranked secondary rows
@@ -94,7 +96,8 @@ may therefore repeat a `ref_key` at distinct offsets.
 "lines": [{"q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s, "score": int,
 "time_factor": f, "pitch_factor": f, "sec_with_match": f}, ...],
 "support": [{"line": i, "q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s, "hits": N}, ...],
-"time_factor_range": [f, f], "pitch_factor_range": [f, f]}, ...]}`
+"time_factor_range": [f, f], "pitch_factor_range": [f, f]}, ...], "total_before_k": N,
+"probe": {"prints": N, "duration_seconds": s, "regions": N, "regions_skipped": N}}`
 
 `lines` are every accepted line behind the row (each region's multiline rows, ordered by probe
 start, then reference start, then score), so a caller can say which probe seconds match which
@@ -116,7 +119,9 @@ first-to-last-hit spans, so a sparse line can span much of a window. Supported c
 (the probe is an excerpt), `reference_within_query` (the probe contains the reference), `partial`
 (neither: an edit, a version, a sample, a short overlap, a vocal against its instrumental). It is
 geometry, not a verdict on identity; naming stays with the caller. Rows sort by `matched_hits`,
-then key, truncated to `k`. With `audio_path`, the window is cut from the whole file's prints, so
+then key, truncated to `k`; `total_before_k` counts the references before the cut. `probe` is the
+probe as asked: its print count, the duration coverage divides by, and its 30-second regions, of
+which `regions_skipped` held fewer than two prints and were not voted. With `audio_path`, the window is cut from the whole file's prints, so
 the window keeps its analysis context. With `targets`, only those stored keys are scored (a pair
 check): each target's row is exactly its row in an unbounded answer, targets the probe does not
 match are absent, an unknown key is an error, and `k` still caps the rows. CLI: `resident
@@ -145,9 +150,10 @@ Both stores must have the same fingerprint config identity or the request fails 
  "b_store": "/optional/target/store", "k": 25, "evidence": false, "multi_line": false,
  "skip_self": false}
 ```
-→ `{"matches": [{"ref_key": "...", "segments": [...as span...], "score_total": int}, ...]}`
+→ `{"matches": [{"ref_key": "...", "segments": [...as span...], "score_total": int}, ...],
+"total_before_k": N}`
 Internally batched/parallel; one request, one response. Sorted score_total-desc, truncated to
-`k`. This verb is why the protocol is coarse: the N-way loop lives inside the engine, never as
+`k`; `total_before_k` counts the references before the cut. This verb is why the protocol is coarse: the N-way loop lives inside the engine, never as
 N wire calls.
 `b_store` has the same probe-A/target-B and config-identity semantics as `span`. Target
 keys and `"all"` are resolved only in B. `multi_line` has the same per-region semantics as

@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{TIME_BIN_SECONDS, seconds_to_bin};
-use crate::{Error, Evidence, Matcher, Result, Store};
+use crate::{Ask, Error, Evidence, Matcher, Result, Store};
 
 const REGION_SECONDS: f64 = 30.0;
 
@@ -146,6 +146,14 @@ pub fn crosscheck(
     )
 }
 
+/// A whole `crosscheck` answer: the references (at most `k`) and how many there were before the
+/// cut, so "not in the top k" is never read as "absent".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CrosscheckAnswer {
+    pub matches: Vec<CrosscheckMatch>,
+    pub total_before_k: usize,
+}
+
 /// `skip_self` never votes B's resource named `a_key` (if B has one), so a self-check spends no
 /// time on its own diagonal and `k` counts only other references. Every other reference's
 /// segments are identical to the unskipped answer.
@@ -160,9 +168,69 @@ pub fn crosscheck_between(
     evidence: bool,
     skip_self: bool,
 ) -> Result<Vec<CrosscheckMatch>> {
-    if k == 0 {
+    let ask = Ask {
+        k,
+        evidence,
+        multi_line: false,
+    };
+    Ok(crosscheck_answer(a_store, b_store, a_key, a_window, targets, ask, skip_self)?.matches)
+}
+
+/// `crosscheck_between` (or, with `ask.multi_line`, `crosscheck_between_multiline`) with the count
+/// of references before the `k` cut.
+pub fn crosscheck_answer(
+    a_store: &Store,
+    b_store: &Store,
+    a_key: &str,
+    a_window: Option<(f64, f64)>,
+    targets: Option<&[String]>,
+    ask: Ask,
+    skip_self: bool,
+) -> Result<CrosscheckAnswer> {
+    if ask.k == 0 {
         return Err(Error::BadRequest("k must be greater than zero".into()));
     }
+    let skip: &[&str] = if skip_self { &[a_key] } else { &[] };
+    let mut matches = if ask.multi_line {
+        crosscheck_between_multiline_geometry(
+            a_store,
+            b_store,
+            a_key,
+            a_window,
+            targets,
+            skip,
+            ask.evidence,
+            COMPATIBILITY_GEOMETRY,
+        )?
+    } else {
+        crosscheck_single_line(
+            a_store,
+            b_store,
+            a_key,
+            a_window,
+            targets,
+            skip,
+            ask.evidence,
+        )?
+    };
+    let total_before_k = matches.len();
+    matches.truncate(ask.k);
+    Ok(CrosscheckAnswer {
+        matches,
+        total_before_k,
+    })
+}
+
+/// Every reference's single-line segments, ranked, uncut.
+fn crosscheck_single_line(
+    a_store: &Store,
+    b_store: &Store,
+    a_key: &str,
+    a_window: Option<(f64, f64)>,
+    targets: Option<&[String]>,
+    skip: &[&str],
+    evidence: bool,
+) -> Result<Vec<CrosscheckMatch>> {
     ensure_compatible(a_store, b_store)?;
     let target_ids = if let Some(keys) = targets {
         let mut ids = HashSet::new();
@@ -174,7 +242,6 @@ pub fn crosscheck_between(
         None
     };
     let regions = region_prints(a_store, a_key, a_window, COMPATIBILITY_GEOMETRY)?;
-    let skip: &[&str] = if skip_self { &[a_key] } else { &[] };
     let matcher = Matcher::skipping(b_store, skip);
     // One sorted walk per shard for every distinct hash (BATCH-LOOKUP), not 64 binary searches
     // per hash per region: the same hits in the same order.
@@ -218,7 +285,6 @@ pub fn crosscheck_between(
             .cmp(&a.score_total)
             .then_with(|| a.ref_key.cmp(&b.ref_key))
     });
-    matches.truncate(k);
     Ok(matches)
 }
 
@@ -248,24 +314,12 @@ pub fn crosscheck_between_multiline(
     evidence: bool,
     skip_self: bool,
 ) -> Result<Vec<CrosscheckMatch>> {
-    if k == 0 {
-        return Err(Error::BadRequest("k must be greater than zero".into()));
-    }
-    let skip: &[&str] = if skip_self { &[a_key] } else { &[] };
-    crosscheck_between_multiline_geometry(
-        a_store,
-        b_store,
-        a_key,
-        a_window,
-        targets,
-        skip,
+    let ask = Ask {
+        k,
         evidence,
-        COMPATIBILITY_GEOMETRY,
-    )
-    .map(|mut matches| {
-        matches.truncate(k);
-        matches
-    })
+        multi_line: true,
+    };
+    Ok(crosscheck_answer(a_store, b_store, a_key, a_window, targets, ask, skip_self)?.matches)
 }
 
 /// `skip_keys` are B resources never voted (absent keys are ignored); see `Matcher::skipping`.

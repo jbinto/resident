@@ -71,6 +71,23 @@ impl Hit {
     }
 }
 
+/// How to answer one question: at most `k` rows, with evidence, with multiline peeling.
+#[derive(Clone, Copy, Debug)]
+pub struct Ask {
+    pub k: usize,
+    pub evidence: bool,
+    pub multi_line: bool,
+}
+
+/// One question's answer: the rows (score-ranked, at most `k`) and how many rows there were
+/// before the cut, so "not in the top k" is never read as "absent". With `multi_line`, a
+/// reference also stops after `k` lines of its own, so the total counts those lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voted {
+    pub rows: Vec<MatchRow>,
+    pub total_before_k: usize,
+}
+
 pub struct Matcher<'a> {
     store: &'a Store,
     /// Resource ids whose hits never reach a voter (sorted). Their postings still count toward
@@ -105,7 +122,9 @@ impl<'a> Matcher<'a> {
         k: usize,
         include_evidence: bool,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted(prints, k, include_evidence, false, None)
+        Ok(self
+            .match_restricted(prints, k, include_evidence, false, None)?
+            .rows)
     }
 
     pub fn match_prints_multiline(
@@ -114,7 +133,9 @@ impl<'a> Matcher<'a> {
         k: usize,
         include_evidence: bool,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted(prints, k, include_evidence, true, None)
+        Ok(self
+            .match_restricted(prints, k, include_evidence, true, None)?
+            .rows)
     }
 
     /// `match_prints` with this store's lookups already batched in `table` (built by
@@ -126,7 +147,9 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
         table: &LookupTable,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted_with(prints, k, include_evidence, false, None, Some(table))
+        Ok(self
+            .match_restricted_with(prints, k, include_evidence, false, None, Some(table))?
+            .rows)
     }
 
     /// `match_prints_multiline` with this store's lookups already batched in `table` (built by
@@ -138,7 +161,9 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
         table: &LookupTable,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted_with(prints, k, include_evidence, true, None, Some(table))
+        Ok(self
+            .match_restricted_with(prints, k, include_evidence, true, None, Some(table))?
+            .rows)
     }
 
     pub fn match_resource(
@@ -150,6 +175,7 @@ impl<'a> Matcher<'a> {
         let id = self.store.resource(ref_key)?.id;
         Ok(self
             .match_restricted(prints, 1, include_evidence, false, Some(id))?
+            .rows
             .into_iter()
             .next())
     }
@@ -162,7 +188,30 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
     ) -> Result<Vec<MatchRow>> {
         let id = self.store.resource(ref_key)?.id;
-        self.match_restricted(prints, k, include_evidence, true, Some(id))
+        Ok(self
+            .match_restricted(prints, k, include_evidence, true, Some(id))?
+            .rows)
+    }
+
+    /// The whole answer to one question: the rows and what was cut to make them. `only` restricts
+    /// voting to one stored key (a pair question); `table` is a batched lookup as in
+    /// `match_prints_with`.
+    pub fn ask(
+        &self,
+        prints: &[Fingerprint],
+        ask: Ask,
+        only: Option<&str>,
+        table: Option<&LookupTable>,
+    ) -> Result<Voted> {
+        let only = only.map(|key| self.store.resource(key)).transpose()?;
+        self.match_restricted_with(
+            prints,
+            ask.k,
+            ask.evidence,
+            ask.multi_line,
+            only.map(|resource| resource.id),
+            table,
+        )
     }
 
     fn match_restricted(
@@ -172,7 +221,7 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
         multi_line: bool,
         only_resource: Option<u32>,
-    ) -> Result<Vec<MatchRow>> {
+    ) -> Result<Voted> {
         self.match_restricted_with(prints, k, include_evidence, multi_line, only_resource, None)
     }
 
@@ -184,7 +233,7 @@ impl<'a> Matcher<'a> {
         multi_line: bool,
         only_resource: Option<u32>,
         table: Option<&LookupTable>,
-    ) -> Result<Vec<MatchRow>> {
+    ) -> Result<Voted> {
         if prints.is_empty() {
             return Err(Error::BadRequest("probe prints must not be empty".into()));
         }
@@ -295,8 +344,12 @@ impl<'a> Matcher<'a> {
                 .then_with(|| a.q_start.total_cmp(&b.q_start))
                 .then_with(|| a.ref_start.total_cmp(&b.ref_start))
         });
+        let total_before_k = rows.len();
         rows.truncate(k);
-        Ok(rows)
+        Ok(Voted {
+            rows,
+            total_before_k,
+        })
     }
 
     /// Every voting resource's hits, contiguous and in the order the reference path appends
@@ -781,7 +834,8 @@ mod tests {
                         for table in [None, Some(&full), Some(&among)] {
                             let fast = matcher
                                 .match_restricted_with(prints, k, evidence, multi_line, None, table)
-                                .unwrap();
+                                .unwrap()
+                                .rows;
                             let reference = matcher
                                 .reference_match(prints, k, evidence, multi_line, None, table)
                                 .unwrap();
@@ -799,7 +853,8 @@ mod tests {
             for multi_line in [false, true] {
                 let fast = plain
                     .match_restricted_with(prints, 5, true, multi_line, Some(target), None)
-                    .unwrap();
+                    .unwrap()
+                    .rows;
                 let reference = plain
                     .reference_match(prints, 5, true, multi_line, Some(target), None)
                     .unwrap();
@@ -863,7 +918,8 @@ mod tests {
             let among = store.lookup_table_among(&hashes, &[t_id]).unwrap();
             let fast = matcher
                 .match_restricted_with(prints, 5, true, false, None, Some(&among))
-                .unwrap();
+                .unwrap()
+                .rows;
             let reference = matcher
                 .reference_match(prints, 5, true, false, None, Some(&among))
                 .unwrap();

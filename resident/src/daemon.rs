@@ -4,10 +4,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use resident_core::config::{MAX_FREQUENCY_BIN, MAX_HASH, bins_to_seconds, effective_profile};
 use resident_core::{
-    DumpResource, Error, Fingerprint, Matcher, ResourceMeta, Store, candidates, candidates_among,
-    crosscheck_between, crosscheck_between_multiline, discover_passages_between, extract_audio,
-    load_dump_dir, load_prints, passages_between, probe_window, span_between,
-    span_between_multiline,
+    Ask, DumpResource, Error, Fingerprint, Matcher, ResourceMeta, Store, candidates_answer,
+    crosscheck_answer, discover_passages_between, extract_audio, load_dump_dir, load_prints,
+    passages_between, probe_window, span_between, span_between_multiline,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -446,11 +445,9 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
                 window.map(|window| (window[0], window[1])),
                 duration,
             )?;
-            let found = match targets {
-                Some(targets) => candidates_among(store, &prints, duration, &targets, k)?,
-                None => candidates(store, &prints, duration, k)?,
-            };
-            Ok(json!({ "candidates": found }))
+            let answer = candidates_answer(store, &prints, duration, targets.as_deref(), k)?;
+            serde_json::to_value(answer)
+                .map_err(|error| Error::Internal(format!("serialize candidates: {error}")))
         }
         Request::Match {
             prints,
@@ -460,13 +457,13 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
             multi_line,
         } => {
             let prints = wire_prints(prints, prints_path)?;
-            let matcher = Matcher::new(store);
-            let rows = if multi_line {
-                matcher.match_prints_multiline(&prints, k, evidence)?
-            } else {
-                matcher.match_prints(&prints, k, evidence)?
+            let ask = Ask {
+                k,
+                evidence,
+                multi_line,
             };
-            Ok(json!({ "rows": rows }))
+            let voted = Matcher::new(store).ask(&prints, ask, None, None)?;
+            Ok(json!({ "rows": voted.rows, "total_before_k": voted.total_before_k }))
         }
         Request::Span {
             a_key,
@@ -506,30 +503,22 @@ fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_co
             };
             let target_store = target.unwrap_or(store);
             let window = a_window.map(|window| (window[0], window[1]));
-            let matches = if multi_line {
-                crosscheck_between_multiline(
-                    store,
-                    target_store,
-                    &a_key,
-                    window,
-                    keys.as_deref(),
-                    k,
-                    evidence,
-                    skip_self,
-                )?
-            } else {
-                crosscheck_between(
-                    store,
-                    target_store,
-                    &a_key,
-                    window,
-                    keys.as_deref(),
-                    k,
-                    evidence,
-                    skip_self,
-                )?
+            let ask = Ask {
+                k,
+                evidence,
+                multi_line,
             };
-            Ok(json!({ "matches": matches }))
+            let answer = crosscheck_answer(
+                store,
+                target_store,
+                &a_key,
+                window,
+                keys.as_deref(),
+                ask,
+                skip_self,
+            )?;
+            serde_json::to_value(answer)
+                .map_err(|error| Error::Internal(format!("serialize crosscheck: {error}")))
         }
         Request::Passages {
             a_key,
