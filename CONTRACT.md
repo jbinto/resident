@@ -61,7 +61,18 @@ may therefore repeat a `ref_key` at distinct offsets.
 "reference_matched_seconds": s, "query_coverage": f, "reference_coverage": f,
 "query_supported_seconds": s, "reference_supported_seconds": s,
 "query_supported_coverage": f, "reference_supported_coverage": f, "offset_seconds": s, "time_factor": f, "pitch_factor": f,
-"relation": "full" | "query_within_reference" | "reference_within_query" | "partial"}, ...]}`
+"relation": "full" | "query_within_reference" | "reference_within_query" | "partial",
+"lines": [{"q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s, "score": int,
+"time_factor": f, "pitch_factor": f, "sec_with_match": f}, ...],
+"support": [{"line": i, "q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s, "hits": N}, ...],
+"time_factor_range": [f, f], "pitch_factor_range": [f, f]}, ...]}`
+
+`lines` are every accepted line behind the row (each region's multiline rows, ordered by probe
+start, then reference start, then score), so a caller can say which probe seconds match which
+reference seconds at what speed; the summary fields are computed from exactly these lines.
+`support` lists the dense runs (the `*_supported_*` rule below) of each line on both clocks, by probe
+start; `line` indexes `lines`. The factor ranges span every line; the summary's factors stay the
+best line's. These fields are additive: every summary field is unchanged.
 
 The probe is cut into 30-second regions on its own clock; each region runs the multiline voter
 against the attached store, and lines are grouped by reference. Matched seconds are the union of

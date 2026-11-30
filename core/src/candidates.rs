@@ -59,6 +59,39 @@ pub struct Candidate {
     pub time_factor: f64,
     pub pitch_factor: f64,
     pub relation: Relation,
+    /// Every accepted line, ordered by probe start then reference start: WHERE the reference sits
+    /// on the probe, at what speed. The summary fields above are computed from these lines.
+    pub lines: Vec<CandidateLine>,
+    /// The stretches that carry evidence (the support runs behind the `*_supported_*` fields),
+    /// on both clocks, ordered by probe start. `line` indexes `lines`.
+    pub support: Vec<CandidateSupport>,
+    /// Smallest and largest factor over `lines` (the summary's factors are the best line's).
+    pub time_factor_range: [f64; 2],
+    pub pitch_factor_range: [f64; 2],
+}
+
+/// One accepted line of one probe region: the voter's row, kept whole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateLine {
+    pub q_start: f64,
+    pub q_stop: f64,
+    pub ref_start: f64,
+    pub ref_stop: f64,
+    pub score: usize,
+    pub time_factor: f64,
+    pub pitch_factor: f64,
+    pub sec_with_match: f64,
+}
+
+/// A dense run of one line's hits (consecutive hits at most 1.5 s apart on both clocks).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateSupport {
+    pub line: usize,
+    pub q_start: f64,
+    pub q_stop: f64,
+    pub ref_start: f64,
+    pub ref_stop: f64,
+    pub hits: usize,
 }
 
 /// Rank the references `prints` matches, best first (matched hits, then key), at most `k`.
@@ -144,7 +177,13 @@ fn ranked(
         }
     }
     let mut found = Vec::with_capacity(by_key.len());
-    for (ref_key, lines) in by_key {
+    for (ref_key, mut lines) in by_key {
+        lines.sort_by(|a, b| {
+            a.q_start
+                .total_cmp(&b.q_start)
+                .then_with(|| a.ref_start.total_cmp(&b.ref_start))
+                .then_with(|| b.score.cmp(&a.score))
+        });
         // Duration metadata can be wrong (Panako's cached-store constant); a reference lasts at
         // least until its last stored print.
         let resource = store.resource(&ref_key)?;
@@ -155,17 +194,20 @@ fn ranked(
             union_seconds(lines.iter().map(|line| (line.q_start, line.q_stop)));
         let reference_matched_seconds =
             union_seconds(lines.iter().map(|line| (line.ref_start, line.ref_stop)));
-        let support: Vec<SupportSpan> = lines
+        let support: Vec<(usize, SupportSpan)> = lines
             .iter()
-            .flat_map(|line| {
+            .enumerate()
+            .flat_map(|(index, line)| {
                 let hits = line.evidence.as_ref().map_or(&[][..], |e| &e.hits[..]);
                 support_from_hits(hits)
+                    .into_iter()
+                    .map(move |span| (index, span))
             })
             .collect();
         let query_supported_seconds =
-            union_seconds(support.iter().map(|span| (span.a_start, span.a_stop)));
+            union_seconds(support.iter().map(|(_, span)| (span.a_start, span.a_stop)));
         let reference_supported_seconds =
-            union_seconds(support.iter().map(|span| (span.b_start, span.b_stop)));
+            union_seconds(support.iter().map(|(_, span)| (span.b_start, span.b_stop)));
         let query_coverage = (query_matched_seconds / query_duration).min(1.0);
         let reference_coverage = fraction(reference_matched_seconds, reference_duration);
         let query_supported_coverage = (query_supported_seconds / query_duration).min(1.0);
@@ -188,11 +230,54 @@ fn ranked(
             (false, true) => Relation::ReferenceWithinQuery,
             (false, false) => Relation::Partial,
         };
+        let range = |value: fn(&MatchRow) -> f64| {
+            lines
+                .iter()
+                .map(value)
+                .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| {
+                    [lo.min(v), hi.max(v)]
+                })
+        };
+        let time_factor_range = range(|line| line.time_factor);
+        let pitch_factor_range = range(|line| line.pitch_factor);
+        let mut support: Vec<CandidateSupport> = support
+            .into_iter()
+            .map(|(line, span)| CandidateSupport {
+                line,
+                q_start: span.a_start,
+                q_stop: span.a_stop,
+                ref_start: span.b_start,
+                ref_stop: span.b_stop,
+                hits: span.hits,
+            })
+            .collect();
+        support.sort_by(|a, b| {
+            a.q_start
+                .total_cmp(&b.q_start)
+                .then_with(|| a.ref_start.total_cmp(&b.ref_start))
+                .then_with(|| a.line.cmp(&b.line))
+        });
         found.push(Candidate {
             matched_hits: lines.iter().map(|line| line.score).sum(),
             offset_seconds: best.ref_start - best.q_start,
             time_factor: best.time_factor,
             pitch_factor: best.pitch_factor,
+            time_factor_range,
+            pitch_factor_range,
+            lines: lines
+                .iter()
+                .map(|line| CandidateLine {
+                    q_start: line.q_start,
+                    q_stop: line.q_stop,
+                    ref_start: line.ref_start,
+                    ref_stop: line.ref_stop,
+                    score: line.score,
+                    time_factor: line.time_factor,
+                    pitch_factor: line.pitch_factor,
+                    sec_with_match: line.sec_with_match,
+                })
+                .collect(),
+            support,
             ref_key,
             query_matched_seconds,
             reference_matched_seconds,
