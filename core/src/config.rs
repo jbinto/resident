@@ -60,6 +60,52 @@ pub static QUERY_PROFILE: std::sync::LazyLock<QueryProfile> = std::sync::LazyLoc
     p
 });
 
+/// Every query-time gate value in effect for this process, as numbers, with where they came from.
+/// Stamped on every answer: two answers are comparable only if their profiles are equal, and
+/// `RESIDENT_QUERY_PROFILE` (read once per process) is otherwise invisible in the output.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EffectiveProfile {
+    /// `"default"` (the pinned Panako values) or `"env"` (`RESIDENT_QUERY_PROFILE` was set).
+    pub source: String,
+    /// The variable's raw value when `source` is `"env"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// True when any gate differs from the pinned default (looser or tighter).
+    pub overridden: bool,
+    pub min_hits_unfiltered: usize,
+    /// A line needs MORE than this many filtered hits.
+    pub min_hits_filtered_exclusive: usize,
+    pub min_match_duration_seconds: f64,
+    pub min_sec_with_match: f64,
+    pub time_factor: [f64; 2],
+    pub pitch_factor: [f64; 2],
+    /// ±hash scan and line residual bound, in hash units and time bins.
+    pub query_range: u64,
+    pub hit_part_max_size: usize,
+    pub hit_part_divider: usize,
+}
+
+pub fn effective_profile() -> EffectiveProfile {
+    let profile = *QUERY_PROFILE;
+    let env = std::env::var("RESIDENT_QUERY_PROFILE").ok();
+    EffectiveProfile {
+        source: if env.is_some() { "env" } else { "default" }.to_owned(),
+        env,
+        overridden: profile.min_hits_unfiltered != MIN_HITS_UNFILTERED
+            || profile.min_hits_filtered_exclusive != MIN_HITS_FILTERED_EXCLUSIVE
+            || profile.min_match_duration_seconds != MIN_MATCH_DURATION_SECONDS,
+        min_hits_unfiltered: profile.min_hits_unfiltered,
+        min_hits_filtered_exclusive: profile.min_hits_filtered_exclusive,
+        min_match_duration_seconds: profile.min_match_duration_seconds,
+        min_sec_with_match: MIN_SECONDS_WITH_MATCH,
+        time_factor: [MIN_TIME_FACTOR, MAX_TIME_FACTOR],
+        pitch_factor: [MIN_FREQUENCY_FACTOR, MAX_FREQUENCY_FACTOR],
+        query_range: QUERY_RANGE,
+        hit_part_max_size: HIT_PART_MAX_SIZE,
+        hit_part_divider: HIT_PART_DIVIDER,
+    }
+}
+
 pub fn config_id() -> String {
     hex::encode(Sha256::digest(IDENTITY.as_bytes()))
 }

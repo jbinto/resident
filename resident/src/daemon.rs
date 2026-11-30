@@ -2,14 +2,14 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use resident_core::config::{MAX_FREQUENCY_BIN, MAX_HASH, bins_to_seconds};
+use resident_core::config::{MAX_FREQUENCY_BIN, MAX_HASH, bins_to_seconds, effective_profile};
 use resident_core::{
     DumpResource, Error, Fingerprint, Matcher, ResourceMeta, Store, candidates, candidates_among,
     crosscheck_between, crosscheck_between_multiline, discover_passages_between, extract_audio,
     load_dump_dir, load_prints, passages_between, probe_window, span_between,
     span_between_multiline,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 struct State {
@@ -19,12 +19,12 @@ struct State {
     writer: Mutex<()>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "verb", rename_all = "lowercase")]
-enum Request {
+pub(crate) enum Request {
     Ping,
     Candidates {
-        #[serde(default)]
+        #[serde(default, skip_serializing)]
         prints: Option<Vec<[u64; 3]>>,
         #[serde(default)]
         prints_path: Option<PathBuf>,
@@ -38,7 +38,7 @@ enum Request {
         targets: Option<Vec<String>>,
     },
     Match {
-        #[serde(default)]
+        #[serde(default, skip_serializing)]
         prints: Option<Vec<[u64; 3]>>,
         #[serde(default)]
         prints_path: Option<PathBuf>,
@@ -122,15 +122,15 @@ enum Request {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
-enum Targets {
+pub(crate) enum Targets {
     All(String),
     Keys(Vec<String>),
 }
 
-#[derive(Debug, Deserialize)]
-struct WireResource {
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct WireResource {
     key: String,
     prints_path: PathBuf,
     duration: f64,
@@ -293,176 +293,18 @@ fn handle(state: &State, request: Request) -> resident_core::Result<Value> {
             Ok(json!({
                 "engine": "resident",
                 "version": env!("CARGO_PKG_VERSION"),
+                "commit": env!("RESIDENT_COMMIT"),
+                "dirty": env!("RESIDENT_DIRTY") == "true",
+                "query_profile": effective_profile(),
                 "store": store,
             }))
         }
-        Request::Candidates {
-            prints,
-            prints_path,
-            audio_path,
-            window,
-            k,
-            targets,
-        } => {
-            let (prints, duration) = match audio_path {
-                Some(audio_path) => {
-                    if prints.is_some() || prints_path.is_some() {
-                        return Err(Error::BadRequest(
-                            "provide exactly one of prints, prints_path or audio_path".into(),
-                        ));
-                    }
-                    let extraction = extract_audio(&audio_path)?;
-                    (extraction.prints, Some(extraction.duration))
-                }
-                None => (wire_prints(prints, prints_path)?, None),
-            };
-            let (prints, duration) = probe_window(
-                prints,
-                window.map(|window| (window[0], window[1])),
-                duration,
-            )?;
-            let store = required_store(state)?;
-            let found = match targets {
-                Some(targets) => candidates_among(&store, &prints, duration, &targets, k)?,
-                None => candidates(&store, &prints, duration, k)?,
-            };
-            Ok(json!({ "candidates": found }))
-        }
-        Request::Match {
-            prints,
-            prints_path,
-            k,
-            evidence,
-            multi_line,
-        } => {
-            let prints = wire_prints(prints, prints_path)?;
-            let store = required_store(state)?;
-            let matcher = Matcher::new(&store);
-            let rows = if multi_line {
-                matcher.match_prints_multiline(&prints, k, evidence)?
-            } else {
-                matcher.match_prints(&prints, k, evidence)?
-            };
-            Ok(json!({ "rows": rows }))
-        }
-        Request::Span {
-            a_key,
-            a_window,
-            b_key,
-            b_store,
-            evidence,
-            multi_line,
-        } => {
-            let store = required_store(state)?;
-            let target_store = b_store.as_deref().map(Store::open).transpose()?;
-            let target_store = target_store.as_ref().unwrap_or(store.as_ref());
-            let window = a_window.map(|window| (window[0], window[1]));
-            let segments = if multi_line {
-                span_between_multiline(&store, target_store, &a_key, window, &b_key, evidence)?
-            } else {
-                span_between(&store, target_store, &a_key, window, &b_key, evidence)?
-            };
-            Ok(json!({ "segments": segments }))
-        }
-        Request::Crosscheck {
-            a_key,
-            a_window,
-            targets,
-            b_store,
-            k,
-            evidence,
-            multi_line,
-            skip_self,
-        } => {
-            let keys = match targets {
-                Targets::All(value) if value == "all" => None,
-                Targets::All(value) => {
-                    return Err(Error::BadRequest(format!(
-                        "targets string must be \"all\", got {value:?}"
-                    )));
-                }
-                Targets::Keys(keys) => Some(keys),
-            };
-            let store = required_store(state)?;
-            let target_store = b_store.as_deref().map(Store::open).transpose()?;
-            let target_store = target_store.as_ref().unwrap_or(store.as_ref());
-            let window = a_window.map(|window| (window[0], window[1]));
-            let matches = if multi_line {
-                crosscheck_between_multiline(
-                    &store,
-                    target_store,
-                    &a_key,
-                    window,
-                    keys.as_deref(),
-                    k,
-                    evidence,
-                    skip_self,
-                )?
-            } else {
-                crosscheck_between(
-                    &store,
-                    target_store,
-                    &a_key,
-                    window,
-                    keys.as_deref(),
-                    k,
-                    evidence,
-                    skip_self,
-                )?
-            };
-            Ok(json!({ "matches": matches }))
-        }
-        Request::Passages {
-            a_key,
-            a_window,
-            b_key,
-            b_store,
-            evidence,
-        } => {
-            let store = required_store(state)?;
-            let target_store = b_store.as_deref().map(Store::open).transpose()?;
-            let target_store = target_store.as_ref().unwrap_or(store.as_ref());
-            let window = a_window.map(|window| (window[0], window[1]));
-            Ok(json!(passages_between(
-                &store,
-                target_store,
-                &a_key,
-                window,
-                &b_key,
-                evidence,
-            )?))
-        }
-        Request::Discover {
-            a_key,
-            a_window,
-            targets,
-            exclude_keys,
-            b_store,
-            evidence,
-        } => {
-            let keys = match targets {
-                Targets::All(value) if value == "all" => None,
-                Targets::All(value) => {
-                    return Err(Error::BadRequest(format!(
-                        "targets string must be \"all\", got {value:?}"
-                    )));
-                }
-                Targets::Keys(keys) => Some(keys),
-            };
-            let store = required_store(state)?;
-            let target_store = b_store.as_deref().map(Store::open).transpose()?;
-            let target_store = target_store.as_ref().unwrap_or(store.as_ref());
-            let window = a_window.map(|window| (window[0], window[1]));
-            Ok(json!(discover_passages_between(
-                &store,
-                target_store,
-                &a_key,
-                window,
-                keys.as_deref(),
-                (!exclude_keys.is_empty()).then_some(exclude_keys.as_slice()),
-                evidence,
-            )?))
-        }
+        query @ (Request::Candidates { .. }
+        | Request::Match { .. }
+        | Request::Span { .. }
+        | Request::Crosscheck { .. }
+        | Request::Passages { .. }
+        | Request::Discover { .. }) => answer(required_store(state)?.as_ref(), query),
         Request::Ingest {
             dump_dir,
             resources,
@@ -556,6 +398,227 @@ fn handle(state: &State, request: Request) -> resident_core::Result<Value> {
             }))
         }
     }
+}
+
+/// Answer one query verb against `store`: the daemon's result body, stamped. The CLI's
+/// `--envelope` prints exactly this, so both edges give one shape.
+pub(crate) fn answer(store: &Store, request: Request) -> resident_core::Result<Value> {
+    let echo = request_echo(&request);
+    let b_store_path = match &request {
+        Request::Span { b_store, .. }
+        | Request::Crosscheck { b_store, .. }
+        | Request::Passages { b_store, .. }
+        | Request::Discover { b_store, .. } => b_store.clone(),
+        _ => None,
+    };
+    let target = b_store_path.as_deref().map(Store::open).transpose()?;
+    let mut body = query(store, target.as_ref(), request)?;
+    if let Value::Object(fields) = &mut body {
+        fields.insert("stamp".into(), stamp(store, target.as_ref(), echo));
+    }
+    Ok(body)
+}
+
+fn query(store: &Store, target: Option<&Store>, request: Request) -> resident_core::Result<Value> {
+    match request {
+        Request::Candidates {
+            prints,
+            prints_path,
+            audio_path,
+            window,
+            k,
+            targets,
+        } => {
+            let (prints, duration) = match audio_path {
+                Some(audio_path) => {
+                    if prints.is_some() || prints_path.is_some() {
+                        return Err(Error::BadRequest(
+                            "provide exactly one of prints, prints_path or audio_path".into(),
+                        ));
+                    }
+                    let extraction = extract_audio(&audio_path)?;
+                    (extraction.prints, Some(extraction.duration))
+                }
+                None => (wire_prints(prints, prints_path)?, None),
+            };
+            let (prints, duration) = probe_window(
+                prints,
+                window.map(|window| (window[0], window[1])),
+                duration,
+            )?;
+            let found = match targets {
+                Some(targets) => candidates_among(store, &prints, duration, &targets, k)?,
+                None => candidates(store, &prints, duration, k)?,
+            };
+            Ok(json!({ "candidates": found }))
+        }
+        Request::Match {
+            prints,
+            prints_path,
+            k,
+            evidence,
+            multi_line,
+        } => {
+            let prints = wire_prints(prints, prints_path)?;
+            let matcher = Matcher::new(store);
+            let rows = if multi_line {
+                matcher.match_prints_multiline(&prints, k, evidence)?
+            } else {
+                matcher.match_prints(&prints, k, evidence)?
+            };
+            Ok(json!({ "rows": rows }))
+        }
+        Request::Span {
+            a_key,
+            a_window,
+            b_key,
+            b_store: _,
+            evidence,
+            multi_line,
+        } => {
+            let target_store = target.unwrap_or(store);
+            let window = a_window.map(|window| (window[0], window[1]));
+            let segments = if multi_line {
+                span_between_multiline(store, target_store, &a_key, window, &b_key, evidence)?
+            } else {
+                span_between(store, target_store, &a_key, window, &b_key, evidence)?
+            };
+            Ok(json!({ "segments": segments }))
+        }
+        Request::Crosscheck {
+            a_key,
+            a_window,
+            targets,
+            b_store: _,
+            k,
+            evidence,
+            multi_line,
+            skip_self,
+        } => {
+            let keys = match targets {
+                Targets::All(value) if value == "all" => None,
+                Targets::All(value) => {
+                    return Err(Error::BadRequest(format!(
+                        "targets string must be \"all\", got {value:?}"
+                    )));
+                }
+                Targets::Keys(keys) => Some(keys),
+            };
+            let target_store = target.unwrap_or(store);
+            let window = a_window.map(|window| (window[0], window[1]));
+            let matches = if multi_line {
+                crosscheck_between_multiline(
+                    store,
+                    target_store,
+                    &a_key,
+                    window,
+                    keys.as_deref(),
+                    k,
+                    evidence,
+                    skip_self,
+                )?
+            } else {
+                crosscheck_between(
+                    store,
+                    target_store,
+                    &a_key,
+                    window,
+                    keys.as_deref(),
+                    k,
+                    evidence,
+                    skip_self,
+                )?
+            };
+            Ok(json!({ "matches": matches }))
+        }
+        Request::Passages {
+            a_key,
+            a_window,
+            b_key,
+            b_store: _,
+            evidence,
+        } => {
+            let target_store = target.unwrap_or(store);
+            let window = a_window.map(|window| (window[0], window[1]));
+            Ok(json!(passages_between(
+                store,
+                target_store,
+                &a_key,
+                window,
+                &b_key,
+                evidence,
+            )?))
+        }
+        Request::Discover {
+            a_key,
+            a_window,
+            targets,
+            exclude_keys,
+            b_store: _,
+            evidence,
+        } => {
+            let keys = match targets {
+                Targets::All(value) if value == "all" => None,
+                Targets::All(value) => {
+                    return Err(Error::BadRequest(format!(
+                        "targets string must be \"all\", got {value:?}"
+                    )));
+                }
+                Targets::Keys(keys) => Some(keys),
+            };
+            let target_store = target.unwrap_or(store);
+            let window = a_window.map(|window| (window[0], window[1]));
+            Ok(json!(discover_passages_between(
+                store,
+                target_store,
+                &a_key,
+                window,
+                keys.as_deref(),
+                (!exclude_keys.is_empty()).then_some(exclude_keys.as_slice()),
+                evidence,
+            )?))
+        }
+        _ => Err(Error::Internal("not a query verb".into())),
+    }
+}
+
+/// What produced an answer, so it can be compared with another or rerun: the engine build, the
+/// store generation(s), every query gate in effect, and the request's own bounds (window, k,
+/// targets, exclusions, flags) with defaults filled in. Inline prints are counted, not echoed.
+fn stamp(store: &Store, target: Option<&Store>, request: Value) -> Value {
+    json!({
+        "engine": "resident",
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("RESIDENT_COMMIT"),
+        "dirty": env!("RESIDENT_DIRTY") == "true",
+        "store": store_stamp(store),
+        "b_store": target.map(store_stamp),
+        "query_profile": effective_profile(),
+        "request": request,
+    })
+}
+
+fn store_stamp(store: &Store) -> Value {
+    let stats = store.stats();
+    json!({
+        "path": stats.path,
+        "generation": stats.generation,
+        "config_id": stats.config_id,
+        "resources": stats.resources,
+        "postings": stats.postings,
+    })
+}
+
+fn request_echo(request: &Request) -> Value {
+    let mut echo = serde_json::to_value(request).unwrap_or(Value::Null);
+    let inline = match request {
+        Request::Candidates { prints, .. } | Request::Match { prints, .. } => prints.as_ref(),
+        _ => None,
+    };
+    if let (Some(prints), Value::Object(fields)) = (inline, &mut echo) {
+        fields.insert("inline_prints".into(), serde_json::json!(prints.len()));
+    }
+    echo
 }
 
 fn prints_to_wire(prints: &[Fingerprint]) -> Vec<[u64; 3]> {
@@ -825,9 +888,89 @@ mod tests {
             };
             (ask("match"), ask("candidates"))
         };
-        let (mapped, ram) = (answers(false), answers(true));
+        let (mut mapped, mut ram) = (answers(false), answers(true));
         assert!(!mapped.0["rows"].as_array().unwrap().is_empty());
         assert!(!mapped.1["candidates"].as_array().unwrap().is_empty());
+        // The two stores live in different temporary roots; only the stamped path may differ.
+        for answer in [&mut mapped.0, &mut mapped.1, &mut ram.0, &mut ram.1] {
+            answer["stamp"]["store"]["path"] = Value::Null;
+        }
         assert_eq!(mapped, ram);
+    }
+
+    fn fixture_state() -> (tempfile::TempDir, State) {
+        let dump = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/store-dump");
+        let root = tempfile::tempdir().unwrap();
+        let state = State {
+            root: root.path().to_path_buf(),
+            ram_index: false,
+            store: RwLock::new(None),
+            writer: Mutex::new(()),
+        };
+        let ingest = json!({"id": "i", "verb": "ingest", "dump_dir": dump});
+        assert_eq!(process_line(&state, &ingest.to_string())["ok"], true);
+        (root, state)
+    }
+
+    /// Every query verb's answer says what produced it: the store generation and config identity
+    /// it ran on, the engine build, every gate in effect, and the request's own bounds with
+    /// defaults filled in. Ping says the same about the process.
+    #[test]
+    fn every_query_answer_is_stamped() {
+        let (_root, state) = fixture_state();
+        let store = required_store(&state).unwrap();
+        let stats = store.stats();
+        let keys: Vec<String> = store.resources().iter().map(|r| r.key.clone()).collect();
+        let first = &store.resources()[0];
+        let wire = prints_to_wire(&store.forward(&first.key, None).unwrap()[200..2_200]);
+        let requests = [
+            json!({"id": "m", "verb": "match", "prints": wire}),
+            json!({"id": "c", "verb": "candidates", "prints": wire, "window": [5.0, 25.0],
+                "targets": [keys[0]]}),
+            json!({"id": "s", "verb": "span", "a_key": keys[0], "a_window": [0.0, 60.0],
+                "b_key": keys[1]}),
+            json!({"id": "x", "verb": "crosscheck", "a_key": keys[0], "a_window": [0.0, 60.0],
+                "targets": "all", "k": 3}),
+            json!({"id": "p", "verb": "passages", "a_key": keys[0], "a_window": [0.0, 60.0],
+                "b_key": keys[1]}),
+            json!({"id": "d", "verb": "discover", "a_key": keys[0], "a_window": [0.0, 60.0],
+                "targets": "all", "exclude_keys": [keys[2]]}),
+        ];
+        for request in &requests {
+            let response = process_line(&state, &request.to_string());
+            assert_eq!(response["ok"], true, "{response}");
+            let stamp = &response["stamp"];
+            assert_eq!(stamp["engine"], "resident");
+            assert_eq!(stamp["commit"], env!("RESIDENT_COMMIT"));
+            assert_eq!(stamp["store"]["generation"], stats.generation);
+            assert_eq!(stamp["store"]["config_id"], stats.config_id);
+            assert!(stamp["b_store"].is_null());
+            let profile = &stamp["query_profile"];
+            assert_eq!(profile["min_hits_unfiltered"], 10);
+            assert_eq!(profile["min_hits_filtered_exclusive"], 5);
+            assert_eq!(profile["min_match_duration_seconds"], 5.0);
+            assert_eq!(profile["time_factor"], json!([0.8, 1.2]));
+            assert_eq!(stamp["request"]["verb"], request["verb"]);
+        }
+        let stamped = |index: usize| {
+            let response = process_line(&state, &requests[index].to_string());
+            response["stamp"]["request"].clone()
+        };
+        // Defaults are filled in; inline prints are counted, not echoed.
+        let matched = stamped(0);
+        assert_eq!(matched["k"], 10);
+        assert_eq!(matched["multi_line"], false);
+        assert_eq!(matched["inline_prints"], 2_000);
+        assert!(matched.get("prints").is_none());
+        let candidates = stamped(1);
+        assert_eq!(candidates["k"], 5);
+        assert_eq!(candidates["window"], json!([5.0, 25.0]));
+        assert_eq!(candidates["targets"], json!([keys[0]]));
+        assert_eq!(stamped(3)["k"], 3);
+        assert_eq!(stamped(5)["exclude_keys"], json!([keys[2]]));
+
+        let ping = process_line(&state, r#"{"id":"g","verb":"ping"}"#);
+        assert_eq!(ping["commit"], env!("RESIDENT_COMMIT"));
+        assert_eq!(ping["query_profile"]["min_hits_unfiltered"], 10);
     }
 }

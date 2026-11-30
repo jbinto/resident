@@ -70,6 +70,10 @@ enum Command {
         /// Score only this stored reference (a pair check). Repeat for each.
         #[arg(long = "target")]
         targets: Vec<String>,
+        /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
+        /// generation, query gates in effect and the request) instead of the bare answer.
+        #[arg(long)]
+        envelope: bool,
     },
     /// Print store statistics as JSON.
     Stats {
@@ -100,6 +104,10 @@ enum Command {
         evidence: bool,
         #[arg(long)]
         multi_line: bool,
+        /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
+        /// generation, query gates in effect and the request) instead of the bare answer.
+        #[arg(long)]
+        envelope: bool,
     },
     /// Compare one stored resource against the store in a batched pass.
     Crosscheck {
@@ -119,6 +127,10 @@ enum Command {
         /// `k` then counts only other references.
         #[arg(long)]
         skip_self: bool,
+        /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
+        /// generation, query gates in effect and the request) instead of the bare answer.
+        #[arg(long)]
+        envelope: bool,
     },
     /// Form geometry-compatible passages between two stored resources.
     Passages {
@@ -137,6 +149,10 @@ enum Command {
         /// Include the raw evidence-bearing region lines behind each passage.
         #[arg(long)]
         evidence: bool,
+        /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
+        /// generation, query gates in effect and the request) instead of the bare answer.
+        #[arg(long)]
+        envelope: bool,
     },
     /// Exhaustively discover passage matches for one stored resource.
     Discover {
@@ -164,6 +180,10 @@ enum Command {
         /// Include the raw evidence-bearing region lines behind each passage.
         #[arg(long)]
         evidence: bool,
+        /// Print the daemon's result body (the answer plus its `stamp`: engine build, store
+        /// generation, query gates in effect and the request) instead of the bare answer.
+        #[arg(long, conflicts_with = "windows")]
+        envelope: bool,
     },
     /// Add a dump directory's resources as one new segment (no existing shard is rewritten),
     /// then run due tiered merges. Changed keys need --replace; their old postings are
@@ -287,6 +307,14 @@ enum Command {
     ValidateCrossStore { fixtures: PathBuf },
 }
 
+/// The CLI's `--envelope`: open the store and print exactly what the daemon would answer.
+fn print_envelope(store: &std::path::Path, request: daemon::Request) -> anyhow::Result<()> {
+    let store = Store::open(store)?;
+    let body = daemon::answer(&store, request)?;
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -353,7 +381,19 @@ fn main() -> anyhow::Result<()> {
             stop,
             k,
             targets,
+            envelope,
         } => {
+            if envelope {
+                let request = daemon::Request::Candidates {
+                    prints: None,
+                    prints_path,
+                    audio_path: audio,
+                    window: start.zip(stop).map(|(start, stop)| [start, stop]),
+                    k,
+                    targets: (!targets.is_empty()).then_some(targets),
+                };
+                return print_envelope(&store, request);
+            }
             let (prints, duration) = match (prints_path, audio) {
                 (Some(path), None) => (load_prints(&path)?, None),
                 (None, Some(audio)) => {
@@ -391,7 +431,19 @@ fn main() -> anyhow::Result<()> {
             stop,
             evidence,
             multi_line,
+            envelope,
         } => {
+            if envelope {
+                let request = daemon::Request::Span {
+                    a_key,
+                    a_window: start.zip(stop).map(|(start, stop)| [start, stop]),
+                    b_key,
+                    b_store,
+                    evidence,
+                    multi_line,
+                };
+                return print_envelope(&store, request);
+            }
             let store = Store::open(&store)?;
             let target_store = b_store.as_deref().map(Store::open).transpose()?;
             let target_store = target_store.as_ref().unwrap_or(&store);
@@ -411,7 +463,21 @@ fn main() -> anyhow::Result<()> {
             evidence,
             multi_line,
             skip_self,
+            envelope,
         } => {
+            if envelope {
+                let request = daemon::Request::Crosscheck {
+                    a_key,
+                    a_window: None,
+                    targets: daemon::Targets::All("all".into()),
+                    b_store,
+                    k,
+                    evidence,
+                    multi_line,
+                    skip_self,
+                };
+                return print_envelope(&store, request);
+            }
             let store = Store::open(&store)?;
             let target_store = b_store.as_deref().map(Store::open).transpose()?;
             let target_store = target_store.as_ref().unwrap_or(&store);
@@ -448,7 +514,18 @@ fn main() -> anyhow::Result<()> {
             start,
             stop,
             evidence,
+            envelope,
         } => {
+            if envelope {
+                let request = daemon::Request::Passages {
+                    a_key,
+                    a_window: start.zip(stop).map(|(start, stop)| [start, stop]),
+                    b_key,
+                    b_store,
+                    evidence,
+                };
+                return print_envelope(&store, request);
+            }
             let store = Store::open(&store)?;
             let target_store = b_store.as_deref().map(Store::open).transpose()?;
             let target_store = target_store.as_ref().unwrap_or(&store);
@@ -472,7 +549,23 @@ fn main() -> anyhow::Result<()> {
             stop,
             windows,
             evidence,
+            envelope,
         } => {
+            if envelope {
+                let request = daemon::Request::Discover {
+                    a_key,
+                    a_window: start.zip(stop).map(|(start, stop)| [start, stop]),
+                    targets: if targets.is_empty() {
+                        daemon::Targets::All("all".into())
+                    } else {
+                        daemon::Targets::Keys(targets)
+                    },
+                    exclude_keys,
+                    b_store,
+                    evidence,
+                };
+                return print_envelope(&store, request);
+            }
             let store = Store::open(&store)?;
             let target_store = b_store.as_deref().map(Store::open).transpose()?;
             let target_store = target_store.as_ref().unwrap_or(&store);

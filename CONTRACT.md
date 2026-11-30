@@ -21,6 +21,35 @@ Error kinds: `store_missing` · `store_version_mismatch` · `config_mismatch` ·
 `"id": null`. The process never exits on bad input; it exits on EOF of stdin or a fatal store
 condition (after emitting an error).
 
+## Stamp
+
+Every query answer (`match`, `candidates`, `span`, `crosscheck`, `passages`, `discover`) also
+carries `"stamp"`: what produced it, so two answers can be compared and a banked one rerun.
+
+```
+"stamp": {"engine": "resident", "version": "<semver>", "commit": "<git sha>|unknown",
+  "dirty": bool,
+  "store": {"path", "generation", "config_id", "resources", "postings"},
+  "b_store": {...as store...} | null,
+  "query_profile": {"source": "default"|"env", "env": "<RESIDENT_QUERY_PROFILE>"?,
+    "overridden": bool, "min_hits_unfiltered": N, "min_hits_filtered_exclusive": N,
+    "min_match_duration_seconds": s, "min_sec_with_match": f, "time_factor": [lo, hi],
+    "pitch_factor": [lo, hi], "query_range": N, "hit_part_max_size": N, "hit_part_divider": N},
+  "request": {"verb": "...", ...every parameter with its default filled in}}
+```
+
+`query_profile` gives the gate values in effect, not a name: `RESIDENT_QUERY_PROFILE` (read once per
+process) loosens three of them, and a loosened answer is not comparable with a default one.
+`request` echoes the bounds that say what an empty answer means (window, `k`, targets, exclusions,
+flags); inline `prints` are counted as `inline_prints`, not echoed. `passages`/`discover` keep their
+`snapshot` unchanged beside the stamp. `ping` also reports `commit`, `dirty` and `query_profile`.
+The stamp is deterministic for one build, store generation and environment, so the determinism rule
+below still holds; a different build or profile changes it on purpose.
+
+The CLI keeps printing bare arrays for `candidates`, `span` and `crosscheck` (callers parse them).
+`--envelope` on `candidates`, `span`, `crosscheck`, `passages` and `discover` prints the daemon's
+result body instead, stamp included.
+
 ## Identity
 
 Resources are keyed by **caller-supplied opaque strings** (`key`). The fixtures use corpus
