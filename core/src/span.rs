@@ -4,7 +4,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{TIME_BIN_SECONDS, seconds_to_bin};
-use crate::{Error, Evidence, Matcher, Result, Store};
+use crate::rejections::{RejectionReport, region_extent, report};
+use crate::{Ask, Error, Evidence, LookupTable, Matcher, Result, Store, Voted};
 
 const REGION_SECONDS: f64 = 30.0;
 
@@ -60,22 +61,56 @@ pub fn span_between(
     b_key: &str,
     evidence: bool,
 ) -> Result<Vec<Segment>> {
+    let ask = Ask {
+        k: 1,
+        evidence,
+        multi_line: false,
+        rejections: false,
+    };
+    Ok(span_answer(a_store, b_store, a_key, a_window, b_key, ask)?.segments)
+}
+
+/// `span_between` (or, with `ask.multi_line`, `span_between_multiline`); with `ask.rejections`,
+/// also why each region that touched B gave no (further) line. `ask.k` is ignored: span has no cut.
+pub fn span_answer(
+    a_store: &Store,
+    b_store: &Store,
+    a_key: &str,
+    a_window: Option<(f64, f64)>,
+    b_key: &str,
+    ask: Ask,
+) -> Result<SpanAnswer> {
+    if ask.multi_line {
+        return span_between_multiline_geometry(
+            a_store,
+            b_store,
+            a_key,
+            a_window,
+            b_key,
+            ask.evidence,
+            COMPATIBILITY_GEOMETRY,
+            ask.rejections,
+        );
+    }
     ensure_compatible(a_store, b_store)?;
     b_store.resource(b_key)?;
     let regions = region_prints(a_store, a_key, a_window, COMPATIBILITY_GEOMETRY)?;
     let matcher = Matcher::new(b_store);
-    let candidates: Vec<_> = regions
-        .par_iter()
-        .map(|prints| matcher.match_resource(prints, b_key, evidence))
+    let ask = Ask { k: 1, ..ask };
+    let voted = vote_regions(&matcher, &regions, ask, Some(b_key), None)?;
+    let mut segments: Vec<Segment> = voted
+        .iter()
+        .flat_map(|(_, region)| region.rows.iter().cloned().map(Segment::from))
         .collect();
-    let mut segments = Vec::new();
-    for candidate in candidates {
-        if let Some(row) = candidate? {
-            segments.push(row.into());
-        }
-    }
     stable_segments(&mut segments);
-    Ok(segments)
+    let rejections = ask
+        .rejections
+        .then(|| report(b_store, voted, |_| true))
+        .transpose()?;
+    Ok(SpanAnswer {
+        segments,
+        rejections,
+    })
 }
 
 pub fn span_multiline(
@@ -96,7 +131,7 @@ pub fn span_between_multiline(
     b_key: &str,
     evidence: bool,
 ) -> Result<Vec<Segment>> {
-    span_between_multiline_geometry(
+    Ok(span_between_multiline_geometry(
         a_store,
         b_store,
         a_key,
@@ -104,9 +139,12 @@ pub fn span_between_multiline(
         b_key,
         evidence,
         COMPATIBILITY_GEOMETRY,
-    )
+        false,
+    )?
+    .segments)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn span_between_multiline_geometry(
     a_store: &Store,
     b_store: &Store,
@@ -115,21 +153,31 @@ pub(crate) fn span_between_multiline_geometry(
     b_key: &str,
     evidence: bool,
     geometry: RegionGeometry,
-) -> Result<Vec<Segment>> {
+    rejections: bool,
+) -> Result<SpanAnswer> {
     ensure_compatible(a_store, b_store)?;
     b_store.resource(b_key)?;
     let regions = region_prints(a_store, a_key, a_window, geometry)?;
     let matcher = Matcher::new(b_store);
-    let rows: Vec<_> = regions
-        .par_iter()
-        .map(|prints| matcher.match_resource_multiline(prints, b_key, usize::MAX, evidence))
+    let ask = Ask {
+        k: usize::MAX,
+        evidence,
+        multi_line: true,
+        rejections,
+    };
+    let voted = vote_regions(&matcher, &regions, ask, Some(b_key), None)?;
+    // Region order is kept; Matcher ranks each region's lines.
+    let segments = voted
+        .iter()
+        .flat_map(|(_, region)| region.rows.iter().cloned().map(Segment::from))
         .collect();
-    let mut segments = Vec::new();
-    // Indexed parallel collection retains region order; Matcher ranks each region's lines.
-    for rows in rows {
-        segments.extend(rows?.into_iter().map(Segment::from));
-    }
-    Ok(segments)
+    let rejections = rejections
+        .then(|| report(b_store, voted, |_| true))
+        .transpose()?;
+    Ok(SpanAnswer {
+        segments,
+        rejections,
+    })
 }
 
 pub fn crosscheck(
@@ -146,6 +194,25 @@ pub fn crosscheck(
     )
 }
 
+/// A whole `crosscheck` answer: the references (at most `k`) and how many there were before the
+/// cut, so "not in the top k" is never read as "absent".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CrosscheckAnswer {
+    pub matches: Vec<CrosscheckMatch>,
+    pub total_before_k: usize,
+    /// Only when asked: the target references A touched that gave no segment, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<RejectionReport>,
+}
+
+/// A whole `span` answer: the segments and, when asked, why regions gave B no line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpanAnswer {
+    pub segments: Vec<Segment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<RejectionReport>,
+}
+
 /// `skip_self` never votes B's resource named `a_key` (if B has one), so a self-check spends no
 /// time on its own diagonal and `k` counts only other references. Every other reference's
 /// segments are identical to the unskipped answer.
@@ -160,9 +227,64 @@ pub fn crosscheck_between(
     evidence: bool,
     skip_self: bool,
 ) -> Result<Vec<CrosscheckMatch>> {
-    if k == 0 {
+    let ask = Ask {
+        k,
+        evidence,
+        multi_line: false,
+        rejections: false,
+    };
+    Ok(crosscheck_answer(a_store, b_store, a_key, a_window, targets, ask, skip_self)?.matches)
+}
+
+/// `crosscheck_between` (or, with `ask.multi_line`, `crosscheck_between_multiline`) with the count
+/// of references before the `k` cut.
+pub fn crosscheck_answer(
+    a_store: &Store,
+    b_store: &Store,
+    a_key: &str,
+    a_window: Option<(f64, f64)>,
+    targets: Option<&[String]>,
+    ask: Ask,
+    skip_self: bool,
+) -> Result<CrosscheckAnswer> {
+    if ask.k == 0 {
         return Err(Error::BadRequest("k must be greater than zero".into()));
     }
+    let skip: &[&str] = if skip_self { &[a_key] } else { &[] };
+    let (mut matches, rejections) = if ask.multi_line {
+        crosscheck_between_multiline_geometry(
+            a_store,
+            b_store,
+            a_key,
+            a_window,
+            targets,
+            skip,
+            ask.evidence,
+            COMPATIBILITY_GEOMETRY,
+            ask.rejections,
+        )?
+    } else {
+        crosscheck_single_line(a_store, b_store, a_key, a_window, targets, skip, ask)?
+    };
+    let total_before_k = matches.len();
+    matches.truncate(ask.k);
+    Ok(CrosscheckAnswer {
+        matches,
+        total_before_k,
+        rejections,
+    })
+}
+
+/// Every reference's single-line segments, ranked, uncut.
+fn crosscheck_single_line(
+    a_store: &Store,
+    b_store: &Store,
+    a_key: &str,
+    a_window: Option<(f64, f64)>,
+    targets: Option<&[String]>,
+    skip: &[&str],
+    ask: Ask,
+) -> Result<(Vec<CrosscheckMatch>, Option<RejectionReport>)> {
     ensure_compatible(a_store, b_store)?;
     let target_ids = if let Some(keys) = targets {
         let mut ids = HashSet::new();
@@ -174,21 +296,20 @@ pub fn crosscheck_between(
         None
     };
     let regions = region_prints(a_store, a_key, a_window, COMPATIBILITY_GEOMETRY)?;
-    let skip: &[&str] = if skip_self { &[a_key] } else { &[] };
     let matcher = Matcher::skipping(b_store, skip);
     // One sorted walk per shard for every distinct hash (BATCH-LOOKUP), not 64 binary searches
     // per hash per region: the same hits in the same order.
     let all_hashes: Vec<u64> = regions.iter().flatten().map(|print| print.hash).collect();
     let table = b_store.lookup_table(&all_hashes)?;
-    let rows: Vec<_> = regions
-        .par_iter()
-        .map(|prints| {
-            matcher.match_prints_with(prints, b_store.resources().len().max(1), evidence, &table)
-        })
-        .collect();
+    let ask = Ask {
+        k: b_store.resources().len().max(1),
+        multi_line: false,
+        ..ask
+    };
+    let voted = vote_regions(&matcher, &regions, ask, None, Some(&table))?;
     let mut by_key = BTreeMap::<String, Vec<Segment>>::new();
-    for rows in rows {
-        for row in rows? {
+    for (_, region) in &voted {
+        for row in region.rows.iter().cloned() {
             let resource = b_store.resource(&row.ref_key)?;
             if target_ids
                 .as_ref()
@@ -218,8 +339,36 @@ pub fn crosscheck_between(
             .cmp(&a.score_total)
             .then_with(|| a.ref_key.cmp(&b.ref_key))
     });
-    matches.truncate(k);
-    Ok(matches)
+    let rejections = ask
+        .rejections
+        .then(|| report(b_store, voted, |id| in_targets(target_ids.as_ref(), id)))
+        .transpose()?;
+    Ok((matches, rejections))
+}
+
+fn in_targets(targets: Option<&HashSet<u32>>, id: u32) -> bool {
+    targets.is_none_or(|ids| ids.contains(&id))
+}
+
+/// Ask each region in parallel, keeping region order and each region's extent.
+fn vote_regions(
+    matcher: &Matcher,
+    regions: &[Vec<crate::Fingerprint>],
+    ask: Ask,
+    only: Option<&str>,
+    table: Option<&LookupTable>,
+) -> Result<Vec<([f64; 2], Voted)>> {
+    regions
+        .par_iter()
+        .map(|prints| {
+            Ok((
+                region_extent(prints),
+                matcher.ask(prints, ask, only, table)?,
+            ))
+        })
+        .collect::<Vec<Result<_>>>()
+        .into_iter()
+        .collect()
 }
 
 pub fn crosscheck_multiline(
@@ -248,24 +397,13 @@ pub fn crosscheck_between_multiline(
     evidence: bool,
     skip_self: bool,
 ) -> Result<Vec<CrosscheckMatch>> {
-    if k == 0 {
-        return Err(Error::BadRequest("k must be greater than zero".into()));
-    }
-    let skip: &[&str] = if skip_self { &[a_key] } else { &[] };
-    crosscheck_between_multiline_geometry(
-        a_store,
-        b_store,
-        a_key,
-        a_window,
-        targets,
-        skip,
+    let ask = Ask {
+        k,
         evidence,
-        COMPATIBILITY_GEOMETRY,
-    )
-    .map(|mut matches| {
-        matches.truncate(k);
-        matches
-    })
+        multi_line: true,
+        rejections: false,
+    };
+    Ok(crosscheck_answer(a_store, b_store, a_key, a_window, targets, ask, skip_self)?.matches)
 }
 
 /// `skip_keys` are B resources never voted (absent keys are ignored); see `Matcher::skipping`.
@@ -279,7 +417,8 @@ pub(crate) fn crosscheck_between_multiline_geometry(
     skip_keys: &[&str],
     evidence: bool,
     geometry: RegionGeometry,
-) -> Result<Vec<CrosscheckMatch>> {
+    rejections: bool,
+) -> Result<(Vec<CrosscheckMatch>, Option<RejectionReport>)> {
     ensure_compatible(a_store, b_store)?;
     let target_ids = if let Some(keys) = targets {
         let mut ids = HashSet::new();
@@ -296,15 +435,18 @@ pub(crate) fn crosscheck_between_multiline_geometry(
     // look every distinct hash up once, in one sorted walk per shard.
     let all_hashes: Vec<u64> = regions.iter().flatten().map(|print| print.hash).collect();
     let table = b_store.lookup_table(&all_hashes)?;
-    let rows: Vec<_> = regions
-        .par_iter()
-        .map(|prints| matcher.match_prints_multiline_with(prints, usize::MAX, evidence, &table))
-        .collect();
+    let ask = Ask {
+        k: usize::MAX,
+        evidence,
+        multi_line: true,
+        rejections,
+    };
+    let voted = vote_regions(&matcher, &regions, ask, None, Some(&table))?;
     // Grouping by reference must retain both chronological region order and the matcher's
     // score rank inside a region; the default b_start ordering would discard that rank.
     let mut by_key = BTreeMap::<String, Vec<(usize, usize, Segment)>>::new();
-    for (region_index, rows) in rows.into_iter().enumerate() {
-        for (line_rank, row) in rows?.into_iter().enumerate() {
+    for (region_index, (_, region)) in voted.iter().enumerate() {
+        for (line_rank, row) in region.rows.iter().cloned().enumerate() {
             let resource = b_store.resource(&row.ref_key)?;
             if target_ids
                 .as_ref()
@@ -336,7 +478,10 @@ pub(crate) fn crosscheck_between_multiline_geometry(
             .cmp(&a.score_total)
             .then_with(|| a.ref_key.cmp(&b.ref_key))
     });
-    Ok(matches)
+    let rejections = rejections
+        .then(|| report(b_store, voted, |id| in_targets(target_ids.as_ref(), id)))
+        .transpose()?;
+    Ok((matches, rejections))
 }
 
 fn ensure_compatible(a_store: &Store, b_store: &Store) -> Result<()> {

@@ -19,6 +19,26 @@ pub struct EvidenceHit {
     pub ref_seconds: f64,
     pub original_hash: u64,
     pub matched_hash: u64,
+    /// Frequency bins of the probe print and of the stored print (`binToHz` in ENGINE-FACTS
+    /// §time), so a pitch can be read off every hit, not only the one at `x1`.
+    pub q_f: u16,
+    pub ref_f: u16,
+}
+
+/// The voter's own line fit (ENGINE-FACTS §matcher steps 5-7), in time bins: `y1`/`y2` are the
+/// modal offsets (reference minus probe time) of the first and last hit parts, `x1`/`x2` the probe
+/// times of the hits that carry them, `slope = (y2 - y1) / (x2 - x1)` and `offset = y1 - slope * x1`
+/// (Java floats, widened). The pitch factor is read off the one hit at `x1`, whose bins are kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineFit {
+    pub y1: i64,
+    pub y2: i64,
+    pub x1: u32,
+    pub x2: u32,
+    pub slope: f64,
+    pub offset: f64,
+    pub x1_q_f: u16,
+    pub x1_ref_f: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +58,7 @@ pub struct Evidence {
     pub hits: Vec<EvidenceHit>,
     pub offset_top: Vec<HistogramBin>,
     pub per_second: Vec<DensityBin>,
+    pub fit: LineFit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +89,97 @@ struct Hit {
 impl Hit {
     fn delta(self) -> i64 {
         i64::from(self.ref_t) - i64::from(self.q_t)
+    }
+}
+
+/// How to answer one question: at most `k` rows, with evidence, with multiline peeling, and with
+/// the votes that ended without a line.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ask {
+    pub k: usize,
+    pub evidence: bool,
+    pub multi_line: bool,
+    pub rejections: bool,
+}
+
+/// One question's answer: the rows (score-ranked, at most `k`) and how many rows there were
+/// before the cut, so "not in the top k" is never read as "absent". With `multi_line`, a
+/// reference also stops after `k` lines of its own, so the total counts those lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voted {
+    pub rows: Vec<MatchRow>,
+    pub total_before_k: usize,
+    /// With `Ask::rejections`: one record per touched reference whose vote ended without (another)
+    /// line, and the ids of the references that gave at least one line (before the `k` cut).
+    pub rejections: Vec<Rejection>,
+    pub accepted: Vec<u32>,
+}
+
+/// The test a reference's vote failed, in the voter's order (ENGINE-FACTS §matcher).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    /// Fewer hits than `min_hits_unfiltered`: at gathering, or what was left after a line.
+    MinHitsUnfiltered,
+    /// The fitted time or pitch factor is outside its range.
+    Factor,
+    /// No more than `min_hits_filtered_exclusive` hits lie on the fitted line.
+    MinHitsFiltered,
+    /// The line's probe span is shorter than `min_match_duration_seconds`.
+    MinMatchDuration,
+    /// The line's hits span no reference time.
+    ReferenceSpan,
+    /// Under `min_sec_with_match` of the line's reference seconds hold a hit.
+    MinSecWithMatch,
+    /// `multi_line` stopped after `k` lines of this reference: a cap, not a failed test.
+    LineLimit,
+}
+
+/// Why one reference's vote (in one probe region) ended without a line, or without another one,
+/// with every measurement the voter had made by then.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rejection {
+    #[serde(skip)]
+    pub resource_id: u32,
+    pub gate: Gate,
+    /// Hits that entered this vote: all of the reference's hits, or the residual after
+    /// `lines_before` accepted lines.
+    pub raw_hits: usize,
+    pub lines_before: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitch_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filtered_hits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_stop: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_stop: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sec_with_match: Option<f64>,
+}
+
+impl Rejection {
+    fn at(resource_id: u32, gate: Gate, raw_hits: usize) -> Self {
+        Self {
+            resource_id,
+            gate,
+            raw_hits,
+            lines_before: 0,
+            time_factor: None,
+            pitch_factor: None,
+            filtered_hits: None,
+            q_start: None,
+            q_stop: None,
+            ref_start: None,
+            ref_stop: None,
+            sec_with_match: None,
+        }
     }
 }
 
@@ -105,7 +217,9 @@ impl<'a> Matcher<'a> {
         k: usize,
         include_evidence: bool,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted(prints, k, include_evidence, false, None)
+        Ok(self
+            .match_restricted(prints, k, include_evidence, false, None)?
+            .rows)
     }
 
     pub fn match_prints_multiline(
@@ -114,7 +228,9 @@ impl<'a> Matcher<'a> {
         k: usize,
         include_evidence: bool,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted(prints, k, include_evidence, true, None)
+        Ok(self
+            .match_restricted(prints, k, include_evidence, true, None)?
+            .rows)
     }
 
     /// `match_prints` with this store's lookups already batched in `table` (built by
@@ -126,7 +242,9 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
         table: &LookupTable,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted_with(prints, k, include_evidence, false, None, Some(table))
+        Ok(self
+            .match_restricted_with(prints, k, include_evidence, false, None, Some(table))?
+            .rows)
     }
 
     /// `match_prints_multiline` with this store's lookups already batched in `table` (built by
@@ -138,7 +256,9 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
         table: &LookupTable,
     ) -> Result<Vec<MatchRow>> {
-        self.match_restricted_with(prints, k, include_evidence, true, None, Some(table))
+        Ok(self
+            .match_restricted_with(prints, k, include_evidence, true, None, Some(table))?
+            .rows)
     }
 
     pub fn match_resource(
@@ -150,6 +270,7 @@ impl<'a> Matcher<'a> {
         let id = self.store.resource(ref_key)?.id;
         Ok(self
             .match_restricted(prints, 1, include_evidence, false, Some(id))?
+            .rows
             .into_iter()
             .next())
     }
@@ -162,7 +283,23 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
     ) -> Result<Vec<MatchRow>> {
         let id = self.store.resource(ref_key)?.id;
-        self.match_restricted(prints, k, include_evidence, true, Some(id))
+        Ok(self
+            .match_restricted(prints, k, include_evidence, true, Some(id))?
+            .rows)
+    }
+
+    /// The whole answer to one question: the rows and what was cut to make them. `only` restricts
+    /// voting to one stored key (a pair question); `table` is a batched lookup as in
+    /// `match_prints_with`.
+    pub fn ask(
+        &self,
+        prints: &[Fingerprint],
+        ask: Ask,
+        only: Option<&str>,
+        table: Option<&LookupTable>,
+    ) -> Result<Voted> {
+        let only = only.map(|key| self.store.resource(key)).transpose()?;
+        self.ask_with(prints, ask, only.map(|resource| resource.id), table)
     }
 
     fn match_restricted(
@@ -172,7 +309,7 @@ impl<'a> Matcher<'a> {
         include_evidence: bool,
         multi_line: bool,
         only_resource: Option<u32>,
-    ) -> Result<Vec<MatchRow>> {
+    ) -> Result<Voted> {
         self.match_restricted_with(prints, k, include_evidence, multi_line, only_resource, None)
     }
 
@@ -180,11 +317,33 @@ impl<'a> Matcher<'a> {
         &self,
         prints: &[Fingerprint],
         k: usize,
-        include_evidence: bool,
+        evidence: bool,
         multi_line: bool,
         only_resource: Option<u32>,
         table: Option<&LookupTable>,
-    ) -> Result<Vec<MatchRow>> {
+    ) -> Result<Voted> {
+        let ask = Ask {
+            k,
+            evidence,
+            multi_line,
+            rejections: false,
+        };
+        self.ask_with(prints, ask, only_resource, table)
+    }
+
+    fn ask_with(
+        &self,
+        prints: &[Fingerprint],
+        ask: Ask,
+        only_resource: Option<u32>,
+        table: Option<&LookupTable>,
+    ) -> Result<Voted> {
+        let Ask {
+            k,
+            evidence: include_evidence,
+            multi_line,
+            rejections: want_rejections,
+        } = ask;
         if prints.is_empty() {
             return Err(Error::BadRequest("probe prints must not be empty".into()));
         }
@@ -266,8 +425,14 @@ impl<'a> Matcher<'a> {
         let capacity = java_hash_map_capacity(lists.len());
         lists.sort_by_key(|(hash, _)| (java_long_bucket(*hash, capacity), probe[hash].first));
 
-        let mut groups = self.gather(&lists, &probe, only_resource)?;
-        let votes: Vec<Result<Vec<MatchRow>>> = groups
+        let mut under_floor = Vec::new();
+        let mut groups = self.gather(
+            &lists,
+            &probe,
+            only_resource,
+            want_rejections.then_some(&mut under_floor),
+        )?;
+        let votes: Vec<Result<(Vec<MatchRow>, Option<Rejection>)>> = groups
             .split()
             .into_par_iter()
             .with_min_len(VOTE_CHUNK)
@@ -277,16 +442,28 @@ impl<'a> Matcher<'a> {
                 if multi_line {
                     self.vote_lines(resource_id, hits, k, include_evidence)
                 } else {
-                    Ok(self
-                        .vote(resource_id, hits, include_evidence)?
-                        .into_iter()
-                        .collect())
+                    Ok(match self.vote(resource_id, hits, include_evidence)? {
+                        Ok(row) => (vec![row], None),
+                        Err(rejection) => (Vec::new(), Some(rejection)),
+                    })
                 }
             })
             .collect();
         let mut rows = Vec::new();
-        for vote in votes {
-            rows.extend(vote?);
+        let mut rejections: Vec<Rejection> = under_floor
+            .into_iter()
+            .map(|(id, hits)| Rejection::at(id, Gate::MinHitsUnfiltered, hits))
+            .collect();
+        let mut accepted = Vec::new();
+        for (index, vote) in votes.into_iter().enumerate() {
+            let (lines, rejection) = vote?;
+            if want_rejections {
+                if !lines.is_empty() {
+                    accepted.push(groups.spans[index].0);
+                }
+                rejections.extend(rejection);
+            }
+            rows.extend(lines);
         }
         rows.sort_by(|a, b| {
             b.score
@@ -295,8 +472,14 @@ impl<'a> Matcher<'a> {
                 .then_with(|| a.q_start.total_cmp(&b.q_start))
                 .then_with(|| a.ref_start.total_cmp(&b.ref_start))
         });
+        let total_before_k = rows.len();
         rows.truncate(k);
-        Ok(rows)
+        Ok(Voted {
+            rows,
+            total_before_k,
+            rejections,
+            accepted,
+        })
     }
 
     /// Every voting resource's hits, contiguous and in the order the reference path appends
@@ -309,6 +492,7 @@ impl<'a> Matcher<'a> {
         lists: &[(u64, &[StoredHit])],
         probe: &HashMap<u64, ProbeHash>,
         only_resource: Option<u32>,
+        mut under_floor: Option<&mut Vec<(u32, usize)>>,
     ) -> Result<Groups> {
         const DROPPED: u32 = u32::MAX;
         let votes = |id: u32| {
@@ -339,6 +523,12 @@ impl<'a> Matcher<'a> {
                 *slot = total;
                 total += count;
             } else {
+                // A touched reference under the floor is a rejection the caller may ask to see.
+                if count > 0
+                    && let Some(under_floor) = under_floor.as_deref_mut()
+                {
+                    under_floor.push((id as u32, count as usize));
+                }
                 *slot = DROPPED;
             }
         }
@@ -381,18 +571,30 @@ impl<'a> Matcher<'a> {
         sorted: &[Hit],
         limit: usize,
         include_evidence: bool,
-    ) -> Result<Vec<MatchRow>> {
+    ) -> Result<(Vec<MatchRow>, Option<Rejection>)> {
         let mut rows = Vec::new();
+        let ended;
         // Most resources find no line at all: vote on the gathered slice and copy only once a
         // line has to be removed. Removing hits keeps the rest sorted, so no re-sort is needed.
         let mut remaining: Option<Vec<Hit>> = None;
         loop {
             let current = remaining.as_deref().unwrap_or(sorted);
-            if current.len() < QUERY_PROFILE.min_hits_unfiltered || rows.len() >= limit {
+            if current.len() < QUERY_PROFILE.min_hits_unfiltered {
+                // Every hit explained by a line is no rejection; a residual too thin to vote is.
+                ended = (!current.is_empty())
+                    .then(|| Rejection::at(resource_id, Gate::MinHitsUnfiltered, current.len()));
                 break;
             }
-            let Some(mut row) = self.vote(resource_id, current, true)? else {
+            if rows.len() >= limit {
+                ended = Some(Rejection::at(resource_id, Gate::LineLimit, current.len()));
                 break;
+            }
+            let mut row = match self.vote(resource_id, current, true)? {
+                Ok(row) => row,
+                Err(rejection) => {
+                    ended = Some(rejection);
+                    break;
+                }
             };
             let evidence = row
                 .evidence
@@ -405,6 +607,10 @@ impl<'a> Matcher<'a> {
                     .or_default() += 1;
             }
             let mut next = remaining.take().unwrap_or_else(|| sorted.to_vec());
+            if let Some(tolerance) = QUERY_PROFILE.residual_tolerance_bins {
+                // Hits this line explains within the tolerance are not evidence for another.
+                next.retain(|hit| !near_line(hit, &evidence.fit, tolerance));
+            }
             next.retain(|hit| {
                 let key = (hit.q_t, hit.ref_t, hit.original_hash, hit.matched_hash);
                 let Some(count) = selected.get_mut(&key) else {
@@ -423,7 +629,14 @@ impl<'a> Matcher<'a> {
             }
             rows.push(row);
         }
-        Ok(rows)
+        let lines_before = rows.len();
+        Ok((
+            rows,
+            ended.map(|rejection| Rejection {
+                lines_before,
+                ..rejection
+            }),
+        ))
     }
 
     /// `hits` must be sorted by probe time (stably, from gathered order), as Panako's are.
@@ -432,7 +645,8 @@ impl<'a> Matcher<'a> {
         resource_id: u32,
         hits: &[Hit],
         include_evidence: bool,
-    ) -> Result<Option<MatchRow>> {
+    ) -> Result<std::result::Result<MatchRow, Rejection>> {
+        let rejected = |gate| Rejection::at(resource_id, gate, hits.len());
         let part_len = HIT_PART_MAX_SIZE.min(
             QUERY_PROFILE
                 .min_hits_unfiltered
@@ -464,8 +678,17 @@ impl<'a> Matcher<'a> {
             && pitch_factor > MIN_FREQUENCY_FACTOR as f32
             && pitch_factor < MAX_FREQUENCY_FACTOR as f32)
         {
-            return Ok(None);
+            return Ok(Err(Rejection {
+                time_factor: Some(f64::from(time_factor)),
+                pitch_factor: Some(f64::from(pitch_factor)),
+                ..rejected(Gate::Factor)
+            }));
         }
+        let factors = |gate| Rejection {
+            time_factor: Some(f64::from(time_factor)),
+            pitch_factor: Some(f64::from(pitch_factor)),
+            ..rejected(gate)
+        };
 
         let filtered: Vec<Hit> = hits
             .iter()
@@ -476,20 +699,31 @@ impl<'a> Matcher<'a> {
             })
             .collect();
         if filtered.len() <= QUERY_PROFILE.min_hits_filtered_exclusive {
-            return Ok(None);
+            return Ok(Err(Rejection {
+                filtered_hits: Some(filtered.len()),
+                ..factors(Gate::MinHitsFiltered)
+            }));
         }
         let first = filtered.first().expect("nonempty filtered hits");
         let last = filtered.last().expect("nonempty filtered hits");
         let q_start = bins_to_seconds(first.q_t);
         let q_stop = bins_to_seconds(last.q_t);
-        if q_stop - q_start < QUERY_PROFILE.min_match_duration_seconds {
-            return Ok(None);
-        }
         let ref_start = bins_to_seconds(first.ref_t);
         let ref_stop = bins_to_seconds(last.ref_t);
+        let spans = |gate| Rejection {
+            filtered_hits: Some(filtered.len()),
+            q_start: Some(q_start),
+            q_stop: Some(q_stop),
+            ref_start: Some(ref_start),
+            ref_stop: Some(ref_stop),
+            ..factors(gate)
+        };
+        if q_stop - q_start < QUERY_PROFILE.min_match_duration_seconds {
+            return Ok(Err(spans(Gate::MinMatchDuration)));
+        }
         let matching_seconds = (ref_stop - ref_start).ceil();
         if matching_seconds <= 0.0 {
-            return Ok(None);
+            return Ok(Err(spans(Gate::ReferenceSpan)));
         }
         let mut density = BTreeMap::<u32, usize>::new();
         for hit in &filtered {
@@ -498,11 +732,26 @@ impl<'a> Matcher<'a> {
         }
         let sec_with_match = 1.0 - (matching_seconds - density.len() as f64) / matching_seconds;
         if sec_with_match < MIN_SECONDS_WITH_MATCH {
-            return Ok(None);
+            return Ok(Err(Rejection {
+                sec_with_match: Some(sec_with_match),
+                ..spans(Gate::MinSecWithMatch)
+            }));
         }
         let resource = self.store.resource_by_id(resource_id)?;
-        let evidence = include_evidence.then(|| make_evidence(&filtered, &density));
-        Ok(Some(MatchRow {
+        let evidence = include_evidence.then(|| {
+            let fit = LineFit {
+                y1,
+                y2,
+                x1: first_hit.q_t,
+                x2: last_hit.q_t,
+                slope: f64::from(slope),
+                offset: f64::from(offset),
+                x1_q_f: first_hit.q_f,
+                x1_ref_f: first_hit.ref_f,
+            };
+            make_evidence(&filtered, &density, fit)
+        });
+        Ok(Ok(MatchRow {
             ref_key: resource.key.clone(),
             q_start,
             q_stop,
@@ -546,6 +795,12 @@ impl Groups {
         }
         parts
     }
+}
+
+/// Within `tolerance` time bins of `fit`'s line, measured as the voter measures its residual.
+fn near_line(hit: &Hit, fit: &LineFit, tolerance: u32) -> bool {
+    let predicted = fit.slope as f32 * hit.q_t as f32 + fit.offset as f32;
+    (hit.delta() as f32 - predicted).abs() <= tolerance as f32
 }
 
 /// The most common time offset, ties broken as Java's HashMap iteration would break them.
@@ -594,7 +849,7 @@ fn java_long_bucket(hash: u64, capacity: usize) -> usize {
     ((folded ^ (folded >> 16)) as usize) & (capacity - 1)
 }
 
-fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>) -> Evidence {
+fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>, fit: LineFit) -> Evidence {
     let mut offsets = HashMap::<i64, usize>::new();
     for &hit in filtered {
         *offsets.entry(hit.delta()).or_default() += 1;
@@ -615,6 +870,8 @@ fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>) -> Evidence {
                 ref_seconds: bins_to_seconds(hit.ref_t),
                 original_hash: hit.original_hash,
                 matched_hash: hit.matched_hash,
+                q_f: hit.q_f,
+                ref_f: hit.ref_f,
             })
             .collect(),
         offset_top,
@@ -622,6 +879,7 @@ fn make_evidence(filtered: &[Hit], density: &BTreeMap<u32, usize>) -> Evidence {
             .iter()
             .map(|(&second, &count)| DensityBin { second, count })
             .collect(),
+        fit,
     }
 }
 
@@ -781,7 +1039,8 @@ mod tests {
                         for table in [None, Some(&full), Some(&among)] {
                             let fast = matcher
                                 .match_restricted_with(prints, k, evidence, multi_line, None, table)
-                                .unwrap();
+                                .unwrap()
+                                .rows;
                             let reference = matcher
                                 .reference_match(prints, k, evidence, multi_line, None, table)
                                 .unwrap();
@@ -799,7 +1058,8 @@ mod tests {
             for multi_line in [false, true] {
                 let fast = plain
                     .match_restricted_with(prints, 5, true, multi_line, Some(target), None)
-                    .unwrap();
+                    .unwrap()
+                    .rows;
                 let reference = plain
                     .reference_match(prints, 5, true, multi_line, Some(target), None)
                     .unwrap();
@@ -863,7 +1123,8 @@ mod tests {
             let among = store.lookup_table_among(&hashes, &[t_id]).unwrap();
             let fast = matcher
                 .match_restricted_with(prints, 5, true, false, None, Some(&among))
-                .unwrap();
+                .unwrap()
+                .rows;
             let reference = matcher
                 .reference_match(prints, 5, true, false, None, Some(&among))
                 .unwrap();

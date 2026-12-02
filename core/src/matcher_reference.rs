@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use rayon::prelude::*;
 
 use super::{
-    Hit, MatchRow, Matcher, java_bucket, java_hash_map_capacity, java_long_bucket, make_evidence,
+    Hit, LineFit, MatchRow, Matcher, java_bucket, java_hash_map_capacity, java_long_bucket,
+    make_evidence,
 };
 use crate::config::{
     HIT_PART_DIVIDER, HIT_PART_MAX_SIZE, MAX_FREQUENCY_FACTOR, MAX_TIME_FACTOR,
@@ -158,6 +159,13 @@ impl Matcher<'_> {
                     .entry((hit.q_t, hit.ref_t, hit.original_hash, hit.matched_hash))
                     .or_default() += 1;
             }
+            if let Some(tolerance) = QUERY_PROFILE.residual_tolerance_bins {
+                let fit = &evidence.fit;
+                remaining.retain(|hit| {
+                    let predicted = fit.slope as f32 * hit.q_t as f32 + fit.offset as f32;
+                    (hit.delta() as f32 - predicted).abs() > tolerance as f32
+                });
+            }
             remaining.retain(|hit| {
                 let key = (hit.q_t, hit.ref_t, hit.original_hash, hit.matched_hash);
                 let Some(count) = selected.get_mut(&key) else {
@@ -194,11 +202,11 @@ impl Matcher<'_> {
         let last = &hits[hits.len() - part_len..];
         let y1 = reference_modal_delta(first);
         let y2 = reference_modal_delta(last);
-        let first_hit = first
+        let first_hit = *first
             .iter()
             .find(|hit| hit.delta() == y1)
             .expect("mode comes from first hits");
-        let last_hit = last
+        let last_hit = *last
             .iter()
             .rev()
             .find(|hit| hit.delta() == y2)
@@ -252,7 +260,19 @@ impl Matcher<'_> {
             return Ok(None);
         }
         let resource = self.store.resource_by_id(resource_id)?;
-        let evidence = include_evidence.then(|| make_evidence(&filtered, &density));
+        let evidence = include_evidence.then(|| {
+            let fit = LineFit {
+                y1,
+                y2,
+                x1: first_hit.q_t,
+                x2: last_hit.q_t,
+                slope: f64::from(slope),
+                offset: f64::from(offset),
+                x1_q_f: first_hit.q_f,
+                x1_ref_f: first_hit.ref_f,
+            };
+            make_evidence(&filtered, &density, fit)
+        });
         Ok(Some(MatchRow {
             ref_key: resource.key.clone(),
             q_start,

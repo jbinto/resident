@@ -21,6 +21,67 @@ Error kinds: `store_missing` · `store_version_mismatch` · `config_mismatch` ·
 `"id": null`. The process never exits on bad input; it exits on EOF of stdin or a fatal store
 condition (after emitting an error).
 
+## Stamp
+
+Every query answer (`match`, `candidates`, `span`, `crosscheck`, `passages`, `discover`) also
+carries `"stamp"`: what produced it, so two answers can be compared and a banked one rerun.
+
+```
+"stamp": {"engine": "resident", "version": "<semver>", "commit": "<git sha>|unknown",
+  "dirty": bool,
+  "store": {"path", "generation", "config_id", "resources", "postings"},
+  "b_store": {...as store...} | null,
+  "query_profile": {"source": "default"|"env", "env": "<RESIDENT_QUERY_PROFILE>"?,
+    "overridden": bool, "min_hits_unfiltered": N, "min_hits_filtered_exclusive": N,
+    "min_match_duration_seconds": s, "min_sec_with_match": f, "time_factor": [lo, hi],
+    "pitch_factor": [lo, hi], "query_range": N, "hit_part_max_size": N, "hit_part_divider": N,
+    "residual_tolerance_bins": N | null},
+  "request": {"verb": "...", ...every parameter with its default filled in}}
+```
+
+`query_profile` gives the gate values in effect, not a name: `RESIDENT_QUERY_PROFILE` (read once per
+process; keys `min_dur`, `min_hits`, `min_filtered`, `residual_tolerance`) loosens three of them or
+changes multiline peeling, and such an answer is not comparable with a default one.
+`residual_tolerance=N` (off by default) makes multiline peeling also drop every residual hit within
+N time bins of an accepted line, not only that line's own filtered hits (±`query_range`), so a line
+at another speed crossing a strong match cannot score on the strong match's near-line hits.
+`request` echoes the bounds that say what an empty answer means (window, `k`, targets, exclusions,
+flags); inline `prints` are counted as `inline_prints`, not echoed. `passages`/`discover` keep their
+`snapshot` unchanged beside the stamp. `ping` also reports `commit`, `dirty` and `query_profile`.
+The stamp is deterministic for one build, store generation and environment, so the determinism rule
+below still holds; a different build or profile changes it on purpose.
+
+The CLI keeps printing bare arrays for `candidates`, `span` and `crosscheck` (callers parse them).
+`--envelope` on `candidates`, `span`, `crosscheck`, `passages` and `discover` prints the daemon's
+result body instead, stamp included.
+
+## Rejections (on request)
+
+`match`, `candidates`, `span` and `crosscheck` take `"rejections": true` (CLI `--rejections`, with
+`--envelope`). The answer then also carries why the references the probe touched gave no line:
+
+```
+"rejections": {"references_touched": N, "references_rejected": N,
+  "by_gate": {"<gate>": N, ...}, "after_line_by_gate": {"<gate>": N, ...},
+  "listed": [{"ref_key": "...", "region": [s, s], "gate": "<gate>", "raw_hits": N,
+    "lines_before": N, "time_factor": f?, "pitch_factor": f?, "filtered_hits": N?,
+    "q_start": s?, "q_stop": s?, "ref_start": s?, "ref_stop": s?, "sec_with_match": f?}, ...],
+  "listed_cut": N}
+```
+
+Gates, in the voter's order: `min_hits_unfiltered` (fewer raw hits than the floor), `factor` (time or
+pitch factor out of range), `min_hits_filtered`, `min_match_duration`, `reference_span` (the line's
+hits span no reference time), `min_sec_with_match`, and `line_limit` (multiline stopped after `k`
+lines: a cap, not a failed test). One record is kept per touched reference and probe region whose
+vote ended without a line (`lines_before` 0, counted in `by_gate`) or without another line (the
+multiline residual, `after_line_by_gate`). Each record carries every measurement the voter had made
+when it stopped, so a near-miss is placed (a 4-second clip is `min_match_duration` with its probe and
+reference seconds and factors). `region` is the probe region's first and last print. Counts cover
+every record; `listed` holds the strongest 100 (most raw hits, then fewer lines before, then
+resource) and `listed_cut` the rest, because a whole-store question touches thousands of references
+with a few hits each. A crosscheck reports only its target set. Asking never changes the answer's
+other fields; absent or false, nothing is added. `passages` and `discover` do not take the flag.
+
 ## Identity
 
 Resources are keyed by **caller-supplied opaque strings** (`key`). The fixtures use corpus
@@ -45,12 +106,23 @@ Store block is null iff no store is attached (which is itself only legal for `pi
 ```
 → `{"rows": [{"ref_key": "...", "q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s,
 "score": int, "time_factor": f, "pitch_factor": f, "sec_with_match": f, "evidence": {...}?},
-...]}`
-Rows sorted score-desc then ref_key; truncated to `k`. Semantics = ENGINE-FACTS §matcher.
+...], "total_before_k": N}`
+Rows sorted score-desc then ref_key; truncated to `k`; `total_before_k` is how many rows there were
+before the cut (with `multi_line`, each reference also stops after `k` lines of its own, so the
+count is of those). Semantics = ENGINE-FACTS §matcher.
 No self-exclusion (callers do that), no merging, no score floor. `multi_line` is off by
 default and preserves jar parity when absent/false. When true, accepted lines are removed from
 each reference's residual hit cloud and the same voter is applied again; ranked secondary rows
 may therefore repeat a `ref_key` at distinct offsets.
+
+`evidence` (here and in `span`/`crosscheck`/`passages` segments) is
+`{"hits": [{"q_t", "ref_t", "q_seconds", "ref_seconds", "original_hash", "matched_hash", "q_f",
+"ref_f"}, ...], "offset_top": [{"bin", "count"}, ...] (top 10), "per_second": [{"second", "count"}, ...],
+"fit": {"y1", "y2", "x1", "x2", "slope", "offset", "x1_q_f", "x1_ref_f"}}`. Hits are the line's
+filtered hits with both frequency bins, so pitch can be read from every hit. `fit` is the voter's
+line in time bins: modal offsets `y1`/`y2` of the first and last parts at probe times `x1`/`x2`,
+`slope`, `offset` (`time_factor = 1/(1-slope)`), and the bins of the one hit at `x1` that the pitch
+factor is read from.
 
 ### candidates — which references a probe contains, with coverage both ways
 ```
@@ -61,7 +133,19 @@ may therefore repeat a `ref_key` at distinct offsets.
 "reference_matched_seconds": s, "query_coverage": f, "reference_coverage": f,
 "query_supported_seconds": s, "reference_supported_seconds": s,
 "query_supported_coverage": f, "reference_supported_coverage": f, "offset_seconds": s, "time_factor": f, "pitch_factor": f,
-"relation": "full" | "query_within_reference" | "reference_within_query" | "partial"}, ...]}`
+"relation": "full" | "query_within_reference" | "reference_within_query" | "partial",
+"lines": [{"q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s, "score": int,
+"time_factor": f, "pitch_factor": f, "sec_with_match": f}, ...],
+"support": [{"line": i, "q_start": s, "q_stop": s, "ref_start": s, "ref_stop": s, "hits": N}, ...],
+"time_factor_range": [f, f], "pitch_factor_range": [f, f]}, ...], "total_before_k": N,
+"probe": {"prints": N, "duration_seconds": s, "regions": N, "regions_skipped": N}}`
+
+`lines` are every accepted line behind the row (each region's multiline rows, ordered by probe
+start, then reference start, then score), so a caller can say which probe seconds match which
+reference seconds at what speed; the summary fields are computed from exactly these lines.
+`support` lists the dense runs (the `*_supported_*` rule below) of each line on both clocks, by probe
+start; `line` indexes `lines`. The factor ranges span every line; the summary's factors stay the
+best line's. These fields are additive: every summary field is unchanged.
 
 The probe is cut into 30-second regions on its own clock; each region runs the multiline voter
 against the attached store, and lines are grouped by reference. Matched seconds are the union of
@@ -76,7 +160,9 @@ first-to-last-hit spans, so a sparse line can span much of a window. Supported c
 (the probe is an excerpt), `reference_within_query` (the probe contains the reference), `partial`
 (neither: an edit, a version, a sample, a short overlap, a vocal against its instrumental). It is
 geometry, not a verdict on identity; naming stays with the caller. Rows sort by `matched_hits`,
-then key, truncated to `k`. With `audio_path`, the window is cut from the whole file's prints, so
+then key, truncated to `k`; `total_before_k` counts the references before the cut. `probe` is the
+probe as asked: its print count, the duration coverage divides by, and its 30-second regions, of
+which `regions_skipped` held fewer than two prints and were not voted. With `audio_path`, the window is cut from the whole file's prints, so
 the window keeps its analysis context. With `targets`, only those stored keys are scored (a pair
 check): each target's row is exactly its row in an unbounded answer, targets the probe does not
 match are absent, an unknown key is an error, and `k` still caps the rows. CLI: `resident
@@ -105,9 +191,10 @@ Both stores must have the same fingerprint config identity or the request fails 
  "b_store": "/optional/target/store", "k": 25, "evidence": false, "multi_line": false,
  "skip_self": false}
 ```
-→ `{"matches": [{"ref_key": "...", "segments": [...as span...], "score_total": int}, ...]}`
+→ `{"matches": [{"ref_key": "...", "segments": [...as span...], "score_total": int}, ...],
+"total_before_k": N}`
 Internally batched/parallel; one request, one response. Sorted score_total-desc, truncated to
-`k`. This verb is why the protocol is coarse: the N-way loop lives inside the engine, never as
+`k`; `total_before_k` counts the references before the cut. This verb is why the protocol is coarse: the N-way loop lives inside the engine, never as
 N wire calls.
 `b_store` has the same probe-A/target-B and config-identity semantics as `span`. Target
 keys and `"all"` are resolved only in B. `multi_line` has the same per-region semantics as

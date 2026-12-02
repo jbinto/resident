@@ -56,7 +56,9 @@ unless a deliberate compatibility change is recorded in `DECISIONS.md` with a re
 
 `multi_line` is off by default. When enabled, the unchanged voter repeatedly peels accepted lines
 from the residual hit cloud and returns every surviving line in stable score order. This is
-additive evidence for blends and repeated offsets, not part of default jar parity.
+additive evidence for blends and repeated offsets, not part of default jar parity. Peeling removes
+exactly the accepted line's filtered hits unless the query profile sets `residual_tolerance`, which
+also removes residual hits within that many time bins of the line (off by default; stamped).
 
 ## Stored-resource questions
 
